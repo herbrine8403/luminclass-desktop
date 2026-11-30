@@ -3,6 +3,7 @@ name: desktop
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
     paths:
       - 'app/**'
       - 'build.gradle.kts'
@@ -16,6 +17,8 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -117,3 +120,28 @@ jobs:
           path: app/build/compose/binaries/main/exe/*.exe
           retention-days: 7
           if-no-files-found: warn
+
+      # 打 v* 标签即发布正式 Release，资产直接取本次构建产物
+      - name: Publish Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: LuminClass ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## LuminClass 桌面端 ${{ github.ref_name }}
+
+            **下载**
+            - `LuminClass-*.exe`：Windows 安装包（per-user 安装，无需管理员权限）
+            - `LuminClass-portable.zip`：免安装便携版，解压后直接运行 `LuminClass.exe`
+
+            **状态**：M1 阶段里程碑，已通过 Windows 冒烟测试（无头自检 + 中文语音转写）。
+            功能尚未完整，课堂录音、截图与 AI 摘要仍在开发中。
+
+            **环境**：仅支持 Windows 10/11 x64。
+          files: |
+            app/build/compose/binaries/main/exe/*.exe
+            LuminClass-portable.zip
