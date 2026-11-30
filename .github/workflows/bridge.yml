@@ -41,6 +41,8 @@ jobs:
           Compress-Archive -Path "$($out.FullName)/*" -DestinationPath "LuminClassBridge.cipx" -Force
 
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: luminclass-bridge
           path: LuminClassBridge.cipx
+          retention-days: 7
