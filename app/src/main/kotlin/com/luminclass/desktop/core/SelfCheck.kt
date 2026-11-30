@@ -47,12 +47,14 @@ object SelfCheck {
         }
 
         items += check("sherpaNative") {
-            // 模型不一定随包分发，这里只验证原生库能否加载。
-            val loader = runCatching {
-                val cls = Class.forName("com.k2fsa.sherpa.onnx.OfflineRecognizer")
-                cls.name
+            when (val r = com.luminclass.desktop.stt.SherpaNative.ensureLoaded()) {
+                is com.luminclass.desktop.stt.SherpaNative.Result.Loaded ->
+                    "已加载 ${r.platform} → ${r.dir.absolutePath}"
+                is com.luminclass.desktop.stt.SherpaNative.Result.Unavailable ->
+                    error(r.reason)
+                com.luminclass.desktop.stt.SherpaNative.Result.NotTried ->
+                    error("未尝试加载")
             }
-            loader.getOrElse { "未打包（净包构建，模型与原生库按需下发）" }
         }
 
         val failed = items.count { !it.ok }

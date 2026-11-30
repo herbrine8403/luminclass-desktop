@@ -22,6 +22,17 @@ dependencies {
     implementation(compose.desktop.currentOs)
     implementation(compose.material3)
     implementation(compose.materialIconsExtended)
+
+    // sherpa-onnx 未发布到可访问的 Maven 仓库（Maven Central 在本网络不可达），
+    // 故将官方 release 的 jar 随仓库分发。原生库按当前构建平台二选一。
+    implementation(files("libs/sherpa-onnx-jvm-2.0.3.jar"))
+    val osName = System.getProperty("os.name").lowercase()
+    val nativeJar = if (osName.contains("win")) {
+        "sherpa-onnx-native-lib-win-x64-2.0.3.jar"
+    } else {
+        "sherpa-onnx-native-lib-linux-x64-2.0.3.jar"
+    }
+    runtimeOnly(files("libs/$nativeJar"))
 }
 
 compose.desktop {
