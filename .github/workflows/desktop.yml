@@ -32,15 +32,34 @@ jobs:
         shell: pwsh
         run: gradle :app:build --no-daemon --stacktrace
 
-      - name: Package MSI
+      - name: Package EXE
         shell: pwsh
-        continue-on-error: true
-        run: gradle :app:packageMsi --no-daemon
+        run: gradle :app:packageExe --no-daemon --stacktrace
+
+      - name: Verify EXE produced
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem app/build/compose/binaries/main/exe/*.exe -ErrorAction SilentlyContinue
+          if (-not $files) { throw "未生成 .exe 安装包" }
+          $files | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+
+      - name: Smoke test (headless self-check)
+        shell: pwsh
+        run: |
+          gradle :app:createDistributable --no-daemon
+          $exe = Get-ChildItem -Path app/build/compose/binaries/main/app -Filter LuminClass.exe -Recurse |
+                 Select-Object -First 1
+          if (-not $exe) { throw "未找到 LuminClass.exe" }
+          Write-Host "exe: $($exe.FullName)"
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '--self-check' -PassThru -Wait
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClass\selfcheck.log'
+          if (Test-Path $log) { Get-Content $log } else { throw "未生成 selfcheck.log" }
+          if ($p.ExitCode -ne 0) { throw "self-check 退出码 $($p.ExitCode)" }
+          if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "self-check 未通过" }
 
       - name: Package portable zip
         shell: pwsh
         run: |
-          gradle :app:createDistributable --no-daemon
           $app = "app/build/compose/binaries/main/app/LuminClass"
           if (Test-Path $app) {
             Compress-Archive -Path "$app/*" -DestinationPath "LuminClass-portable.zip" -Force
@@ -51,7 +70,7 @@ jobs:
       - name: Report artifacts
         shell: pwsh
         run: |
-          Get-ChildItem app/build/compose/binaries/main/msi/*.msi -ErrorAction SilentlyContinue |
+          Get-ChildItem app/build/compose/binaries/main/exe/*.exe -ErrorAction SilentlyContinue |
             Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
           if (Test-Path LuminClass-portable.zip) {
             Get-Item LuminClass-portable.zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
@@ -62,6 +81,6 @@ jobs:
         continue-on-error: true
         with:
           name: luminclass-desktop
-          path: app/build/compose/binaries/main/msi/*.msi
+          path: app/build/compose/binaries/main/exe/*.exe
           retention-days: 7
           if-no-files-found: warn

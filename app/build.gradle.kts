@@ -29,7 +29,8 @@ compose.desktop {
         mainClass = "com.luminclass.desktop.MainKt"
 
         nativeDistributions {
-            targetFormats(TargetFormat.Msi)
+            // 交付物必须是 .exe 安装包（jpackage 的 exe 类型，Windows 上由 WiX 生成）
+            targetFormats(TargetFormat.Exe)
             packageName = "LuminClass"
             packageVersion = "0.1.0"
             description = "LuminClass Desktop"
