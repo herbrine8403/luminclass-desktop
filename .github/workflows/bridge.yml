@@ -1,0 +1,46 @@
+name: bridge
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'bridge/**'
+      - '.github/workflows/bridge.yml'
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore
+        working-directory: bridge/LuminClass.Bridge
+        run: dotnet restore
+
+      - name: Show resolved plugin SDK version
+        working-directory: bridge/LuminClass.Bridge
+        run: dotnet list package
+
+      - name: Build
+        working-directory: bridge/LuminClass.Bridge
+        run: dotnet build -c Release --no-restore
+
+      - name: Pack cipx
+        shell: pwsh
+        run: |
+          $rel = "bridge/LuminClass.Bridge/bin/Release"
+          $out = Get-ChildItem $rel -Directory | Where-Object { $_.Name -like 'net*' } | Select-Object -First 1
+          if (-not $out) { throw "未找到构建输出目录" }
+          Write-Host "输出目录: $($out.FullName)"
+          Get-ChildItem $out.FullName -Filter *.dll | Select-Object Name, Length
+          Compress-Archive -Path "$($out.FullName)/*" -DestinationPath "LuminClassBridge.cipx" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: luminclass-bridge
+          path: LuminClassBridge.cipx

@@ -1,0 +1,28 @@
+# ---- Kotlin / Gradle ----
+.gradle/
+build/
+**/build/
+!gradle/wrapper/gradle-wrapper.jar
+local.properties
+*.hprof
+
+# ---- IDE ----
+.idea/
+*.iml
+.vscode/
+
+# ---- .NET ----
+bridge/**/bin/
+bridge/**/obj/
+bridge/**/*.cipx
+*.user
+
+# ---- 运行期数据（绝不入库）----
+*.log
+logs/
+recordings/
+shots/
+*.db
+*.db-journal
+.env
+secrets/
