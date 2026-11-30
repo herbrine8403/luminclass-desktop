@@ -57,6 +57,39 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "self-check 退出码 $($p.ExitCode)" }
           if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "self-check 未通过" }
 
+      - name: Restore ASR model cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}\.models
+          key: asr-zh14-v1
+
+      - name: Ensure ASR model
+        shell: pwsh
+        run: |
+          $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
+          if (-not (Test-Path (Join-Path $dir 'tokens.txt'))) {
+            $url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23.tar.bz2'
+            curl.exe -fL --retry 3 --max-time 600 -o model.tar.bz2 $url
+            tar -xjf model.tar.bz2
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            Copy-Item '.\sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23\*' $dir -Recurse -Force
+          }
+          Get-ChildItem $dir -Name
+
+      - name: Smoke test (transcribe)
+        shell: pwsh
+        run: |
+          $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
+          $exe = Get-ChildItem -Path app/build/compose/binaries/main/app -Filter LuminClass.exe -Recurse |
+                 Select-Object -First 1
+          if (-not $exe) { throw "未找到 LuminClass.exe" }
+          $wav = Join-Path $dir 'test_wavs\0.wav'
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--transcribe', $dir, $wav) -PassThru -Wait
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClass\transcribe.log'
+          if (Test-Path $log) { Get-Content $log } else { throw "未生成 transcribe.log" }
+          if ($p.ExitCode -ne 0) { throw "转写退出码 $($p.ExitCode)" }
+          if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "转写未产出文本" }
+
       - name: Package portable zip
         shell: pwsh
         run: |

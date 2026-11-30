@@ -26,3 +26,6 @@ shots/
 *.db-journal
 .env
 secrets/
+
+# CI 下载的语音模型（体积大，按需获取）
+.models/
