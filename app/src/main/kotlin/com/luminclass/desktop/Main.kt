@@ -105,7 +105,12 @@ fun main(args: Array<String>) {
         // 界面进不去时的兜底：命令行跑一次，报告落在数据目录里
         args.contains("--diag") -> {
             val f = runCatching { Diagnostics.export(null) }
-            f.onSuccess { println("诊断报告：${it.absolutePath}") }
+            f.onSuccess {
+                println("诊断报告：${it.absolutePath}")
+                // 装出来的 exe 是 GUI 子系统，在 PowerShell 里跑根本不显示 stdout，
+                // 光 println 等于石沉大海。直接把文件在资源管理器里选出来，有没有控制台都能用。
+                runCatching { Diagnostics.reveal(it) }
+            }
             f.onFailure { println("导出失败：${it.message}") }
             exitProcess(if (f.isSuccess) 0 else 2)
         }
@@ -195,7 +200,9 @@ private fun runGui(): Int {
                 },
                 visible = windowVisible,
                 state = windowState,
-                title = "LuminClass",
+                // 标题带版本号：装了半天还是旧版的时候，看一眼标题栏就能确认，
+                // 不用再翻日志、翻「应用和功能」——这两处对不上过好几次。
+                title = "LuminClass v${com.luminclass.desktop.core.BuildInfo.VERSION}",
                 icon = appIcon
             ) {
                 LaunchedEffect(Unit) {

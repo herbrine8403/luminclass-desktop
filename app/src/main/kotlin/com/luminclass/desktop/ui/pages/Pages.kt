@@ -1,6 +1,7 @@
 package com.luminclass.desktop.ui.pages
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +29,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,9 +39,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.rememberDialogState
 import com.luminclass.desktop.ai.AgnesClient
 import com.luminclass.desktop.config.AppConfig
 import com.luminclass.desktop.core.Diagnostics
@@ -47,6 +53,7 @@ import com.luminclass.desktop.core.Engine
 import com.luminclass.desktop.model.ModelManager
 import com.luminclass.desktop.session.LessonRecord
 import com.luminclass.desktop.session.LessonState
+import com.luminclass.desktop.ui.theme.LuminClassTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -58,6 +65,10 @@ private val dateFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日")
 
 @Composable
 fun TodayPage(engine: Engine, state: Engine.State) {
+    // 用 id 记，不用对象引用：录制中 LessonRecord 每隔几秒就被替换一次，
+    // 存引用的话弹窗里的句子会停在打开那一刻，看着像"识别卡住了"。
+    var detailId by remember { mutableStateOf<String?>(null) }
+
     Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
         Header(
             title = "今日",
@@ -89,7 +100,9 @@ fun TodayPage(engine: Engine, state: Engine.State) {
                     Spacer(Modifier.height(12.dp))
                 } else {
                     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(state.today) { lesson -> LessonCard(lesson) }
+                        items(state.today) { lesson ->
+                            LessonCard(lesson, onClick = { detailId = lesson.id })
+                        }
                     }
                 }
             }
@@ -101,6 +114,93 @@ fun TodayPage(engine: Engine, state: Engine.State) {
             }
         }
     }
+
+    state.today.firstOrNull { it.id == detailId }?.let { lesson ->
+        TranscriptDialog(lesson, onClose = { detailId = null })
+    }
+}
+
+/**
+ * 一节课的转写全文。
+ *
+ * 之前识别到的句子只活在「实时」卡片那一行里，下一句就把它顶掉了；
+ * 今日页的卡片又只显示「N 句」这个数字。也就是说，老师能看见「识别到了一句话」，
+ * 却没有任何地方能读到那句话——这是个功能缺口，不是显示问题。
+ */
+@Composable
+private fun TranscriptDialog(lesson: LessonRecord, onClose: () -> Unit) {
+    val clipboard = LocalClipboardManager.current
+    Dialog(
+        onCloseRequest = onClose,
+        title = "${lesson.index.toString().padStart(2, '0')} ${lesson.subject} · 转写全文",
+        state = rememberDialogState(width = 780.dp, height = 640.dp)
+    ) {
+        // Dialog 是独立窗口，不在主组合树里，主题得自己包一层
+        LuminClassTheme {
+            Column(Modifier.fillMaxSize().padding(20.dp)) {
+                Text(
+                    "${lesson.startAt.hhmm()} – ${lesson.endAt?.hhmm() ?: "进行中"} · ${lesson.segments.size} 句 · ${lesson.speechMs / 1000} 秒语音",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(12.dp))
+
+                if (lesson.segments.isEmpty()) {
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        Text(
+                            if (lesson.state == LessonState.RECORDING) "还没识别到句子。等一会儿，说完一句就会出现。"
+                            else "这节课没有识别到语音。可能是麦克风没声音，或者音量太小没过 VAD 门限。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(lesson.segments) { seg ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(
+                                    seg.startMs.mmss(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.outline,
+                                    modifier = Modifier.width(46.dp)
+                                )
+                                Text(
+                                    seg.text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { clipboard.setText(AnnotatedString(lesson.text)) },
+                        enabled = lesson.segments.isNotEmpty()
+                    ) { Text("复制全文") }
+                    OutlinedButton(onClick = {
+                        Thread { runCatching { Diagnostics.openFolder() } }.apply { isDaemon = true }.start()
+                    }) { Text("打开数据目录") }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = onClose) { Text("关闭") }
+                }
+            }
+        }
+    }
+}
+
+/** 毫秒转 mm:ss，弹窗左侧那列时间轴用。 */
+private fun Long.mmss(): String {
+    val total = this / 1000
+    return "%02d:%02d".format(total / 60, total % 60)
 }
 
 @Composable
@@ -172,13 +272,27 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
                 color = MaterialTheme.colorScheme.primary
             )
             Spacer(Modifier.height(8.dp))
-            Text(
-                state.lastSentence.ifBlank {
-                    if (state.recording) "等待说话…（静音段不送识别器，省 CPU）" else "未开始录制"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (state.recentSentences.isEmpty()) {
+                Text(
+                    if (state.recording) "等待说话…（静音段不送识别器，省 CPU）" else "未开始录制",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                // 新的在上，旧的渐隐，最新的那句加粗——一眼能看出识别是不是还在走
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    state.recentSentences.forEachIndexed { i, line ->
+                        Text(
+                            line,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (i == 0) FontWeight.Medium else FontWeight.Normal,
+                            color = if (i == 0) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f + 0.1f * (3 - i).coerceAtLeast(0)),
+                            maxLines = 3
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(16.dp))
             HorizontalDivider()
             Spacer(Modifier.height(12.dp))
@@ -269,8 +383,11 @@ private fun StatCard(value: String, label: String, modifier: Modifier = Modifier
 }
 
 @Composable
-private fun LessonCard(lesson: LessonRecord) {
-    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))) {
+private fun LessonCard(lesson: LessonRecord, onClick: () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))
+    ) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -282,7 +399,12 @@ private fun LessonCard(lesson: LessonRecord) {
                 Column(Modifier.weight(1f)) {
                     Text(lesson.subject, style = MaterialTheme.typography.titleSmall)
                     Text(
-                        "${lesson.startAt.hhmm()} – ${lesson.endAt?.hhmm() ?: "进行中"} · ${lesson.segments.size} 句 · ${lesson.speechMs / 60000} 分语音",
+                        buildString {
+                            append("${lesson.startAt.hhmm()} – ${lesson.endAt?.hhmm() ?: "进行中"}")
+                            append(" · ${lesson.segments.size} 句")
+                            append(" · ${lesson.speechMs / 60000} 分语音")
+                            if (lesson.segments.isNotEmpty()) append(" · 点击看全文")
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -321,6 +443,7 @@ private fun StatusPill(state: LessonState) {
 
 @Composable
 fun ReportPage(state: Engine.State) {
+    var detailId by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
         Header("报告", "每节课一张卡片：摘要、截图数量与转写句数")
         if (state.today.isEmpty()) {
@@ -329,7 +452,7 @@ fun ReportPage(state: Engine.State) {
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             items(state.today) { lesson ->
-                Card(Modifier.fillMaxWidth()) {
+                Card(Modifier.fillMaxWidth().clickable { detailId = lesson.id }) {
                     Column(Modifier.padding(20.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
@@ -363,6 +486,10 @@ fun ReportPage(state: Engine.State) {
                 }
             }
         }
+    }
+
+    state.today.firstOrNull { it.id == detailId }?.let { lesson ->
+        TranscriptDialog(lesson, onClose = { detailId = null })
     }
 }
 

@@ -14,7 +14,7 @@
 ; 产物：dist\LuminClass-<版本>-setup.exe
 
 #define AppName        "LuminClass"
-#define AppVersion     "0.2.6"
+#define AppVersion     "0.2.7"
 #define AppPublisher   "LuminClass"
 #define AppExe         "LuminClass.exe"
 #define SourceDir      "..\app\build\compose\binaries\main\app\LuminClass"
@@ -59,6 +59,16 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; 覆盖安装前先把程序目录清空。
+;
+; 只靠 ignoreversion 只会覆盖同名文件，删不掉上一个版本多出来的类。真出现过
+; 「新 exe + 旧 jar」混着跑的情况：标题栏写着新版本，功能还是老的，查半天。
+; 课堂数据在 %LOCALAPPDATA%\LuminClassData，不在这个目录里，清空不会丢东西。
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\app"
+Type: filesandordirs; Name: "{app}\runtime"
+Type: files; Name: "{app}\LuminClass.cfg"
+
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppExe}"; Tasks: desktopicon
@@ -70,3 +80,17 @@ Filename: "{app}\{#AppExe}"; Description: "运行 {#AppName}"; Flags: nowait pos
 ; 只删程序目录。课堂录音和模型在 %LOCALAPPDATA%\LuminClassData，
 ; 不在安装目录里，卸载不会碰它们。
 Type: filesandordirs; Name: "{app}"
+
+[Code]
+// 早期版本是 jpackage 生成的 exe 安装包，装到 %LOCALAPPDATA%\LuminClass。
+// 那个位置和本安装包的 AppId 没有关联，升级时不会被当成「旧版本」清掉，
+// 于是机器上同时躺着两套：桌面上那个图标指的还是老的那套，点开自然还是老界面。
+// 装之前先把它删掉，只留 %APPDATA% 之外的课堂数据（在 LuminClassData，不受影响）。
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssInstall then
+  begin
+    DelTree(ExpandConstant('{localappdata}\LuminClass'), True, True, True);
+    DelTree(ExpandConstant('{localappdata}\Programs\LuminClass'), True, True, True);
+  end;
+end;

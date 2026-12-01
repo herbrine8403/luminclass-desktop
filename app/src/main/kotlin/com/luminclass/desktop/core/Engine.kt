@@ -38,6 +38,8 @@ class Engine(@Volatile var config: AppConfig) {
         val bridgePhase: String = "",
         val speechSeconds: Long = 0,
         val lastSentence: String = "",
+        /** 最近几句话，新的在前。只留 6 条，够看清刚才说了什么，又不撑爆内存。 */
+        val recentSentences: List<String> = emptyList(),
         val pendingUpload: Int = 0,
         val aiConfigured: Boolean = false,
         val serverConfigured: Boolean = false,
@@ -290,7 +292,16 @@ class Engine(@Volatile var config: AppConfig) {
             startAt = startAt.toString()
         )
         val s = RecordingSession(record, localStt, config) { rec, seg ->
-            update { it.copy(currentLesson = rec, lastSentence = seg.text, today = mergeToday(rec)) }
+            update {
+                it.copy(
+                    currentLesson = rec,
+                    lastSentence = seg.text,
+                    // 实时区只显示一句话的话，上一句说完就没了，现场没法判断
+                    // 「刚才到底识别对没有」。留最近几条，够对照。
+                    recentSentences = (listOf(seg.text) + it.recentSentences).take(6),
+                    today = mergeToday(rec)
+                )
+            }
         }
         s.start()
         if (s.lastError != null) {
@@ -302,7 +313,8 @@ class Engine(@Volatile var config: AppConfig) {
         update {
             it.copy(
                 phase = "录制中", currentLesson = record, recording = true,
-                today = mergeToday(record), message = null
+                today = mergeToday(record), message = null,
+                lastSentence = "", recentSentences = emptyList()
             )
         }
         Paths.log("engine", "开始录制 $index $subject startAt=$startAt mic=${s.micName}")

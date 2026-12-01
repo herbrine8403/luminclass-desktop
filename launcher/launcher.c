@@ -314,9 +314,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
         return fail(L"自身路径不含目录分隔符", 3, NULL);
     *slash = L'\0';
 
+    /* 命令行模式（--diag 之类）要用 java.exe：javaw 是 GUI 子系统，即使父进程
+     * 有控制台也不会往里写，System.out 直接是空流。之前 pwsh 里跑 --diag
+     * 一行输出都没有，就是卡在这儿。 */
     wchar_t javaw[MAX_PATH_LONG];
     wcscpy(javaw, dir);
-    wcscat(javaw, L"\\runtime\\bin\\javaw.exe");
+    wcscat(javaw, g_cli ? L"\\runtime\\bin\\java.exe" : L"\\runtime\\bin\\javaw.exe");
+    if (g_cli && !fileExists(javaw)) {
+        // 老包里没带 java.exe，退回 javaw，宁可没有输出也别不跑
+        wcscpy(javaw, dir);
+        wcscat(javaw, L"\\runtime\\bin\\javaw.exe");
+    }
 
     appendLog(g_cli ? L"[launcher] ---- CLI ----" : L"[launcher] ---- GUI ----");
     {
@@ -324,13 +332,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
         wcscpy(line, L"[launcher] dir=");
         wcscat(line, dir);
         appendLog(line);
-        wcscpy(line, L"[launcher] javaw=");
+        wcscpy(line, L"[launcher] java=");
         wcscat(line, javaw);
         appendLog(line);
     }
 
     if (!fileExists(javaw))
         return fail(L"缺少 runtime\\bin\\javaw.exe，程序文件不完整，请重新安装", 4, NULL);
+
+    /* 本 exe 是 GUI 子系统，从 pwsh/cmd 启动时不会自动挂上调用方的控制台。
+     * 主动 attach 一下，java.exe 的输出才能落到用户眼前那扇窗口里。
+     * 双击启动（g_cli 为假）没有控制台，不 attach，免得弹黑框。 */
+    if (g_cli)
+        AttachConsole(ATTACH_PARENT_PROCESS);
 
     wchar_t appDir[MAX_PATH_LONG];
     wcscpy(appDir, dir);
