@@ -76,12 +76,26 @@ jobs:
           Write-Host "exe = $exe ($((Get-Item $exe).Length) 字节)"
           if (-not (Test-Path (Join-Path $dest 'runtime\bin\javaw.exe'))) { throw "副本里没有 javaw.exe" }
 
-          $p = Start-Process -FilePath $exe -ArgumentList '--self-check' -PassThru
-          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "中文路径下启动超时" }
-          Write-Host "中文路径 exit = $($p.ExitCode)"
+          # 对照 1：绕开我们的壳，直接用 javaw 跑同一份 classpath。
+          # 它能过而 exe 不能过，就说明问题在壳而不在 java。
+          $jw = Join-Path $dest 'runtime\bin\javaw.exe'
+          $rj = Start-Process -FilePath $jw -WorkingDirectory $dest -PassThru `
+                -ArgumentList '-cp "app\*" com.luminclass.desktop.MainKt --self-check'
+          if (-not $rj.WaitForExit(180000)) { $rj.Kill(); Write-Host 'javaw 直启 = timeout' }
+          else { Write-Host "javaw 直启 exit = $($rj.ExitCode)" }
 
+          # 对照 2：我们自己的启动器
+          $p = Start-Process -FilePath $exe -ArgumentList '--self-check' -PassThru
+          $timeout = -not $p.WaitForExit(180000)
+          if ($timeout) { $p.Kill() }
+
+          $llog = Join-Path $env:LOCALAPPDATA 'LuminClassData\launcher.log'
+          if (Test-Path $llog) { Write-Host '--- launcher.log ---'; Get-Content $llog }
           $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\selfcheck.log'
-          if (Test-Path $log) { Get-Content $log }
+          if (Test-Path $log) { Write-Host '--- selfcheck.log ---'; Get-Content $log }
+
+          if ($timeout) { throw "中文路径下启动超时（可能卡在错误对话框）" }
+          Write-Host "中文路径 exit = $($p.ExitCode)"
           if ($p.ExitCode -ne 0) { throw "自建启动器在中文路径下仍失败（退出码 $($p.ExitCode)）" }
           Write-Host '自建启动器在中文路径下工作正常'
 
