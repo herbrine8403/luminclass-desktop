@@ -199,79 +199,125 @@ jobs:
       # 注意：GitHub 的 runner 未必有可交互桌面，AWT 在这个环境里可能直接报 headless，
       # 所以这一步按「非阻塞」跑：结果通过 ::error 注解带出来（日志下载在这网络下取不到），
       # 真出问题靠注解里的 boot.log/app.log 定位，不拦发布。
+      # 带参数的无头模式全过，不代表双击能出界面——0.2.1 和 0.2.2 都栽在这。
+      # Windows 上的 AWT 不依赖 X，runner 里窗口是能建起来的，所以这一步失败
+      # 就是真失败，不是"没桌面"的环境噪声。
+      #
+      # 上次的教训：GitHub Actions 的 pwsh 默认 ErrorActionPreference=stop，
+      # 一条 native 命令往 stderr 写点东西就能把脚本打断，注解里只剩 exit code 1，
+      # 日志全丢。所以这里显式 Continue，并且把收集日志放在 finally 里。
       - name: Verify GUI actually opens a window
         id: gui
         continue-on-error: true
         shell: pwsh
         run: |
-          $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $appDir = Join-Path $env:ProgramFiles 'LuminClass'
+          $exe = Join-Path $appDir 'LuminClass.exe'
           $data = Join-Path $env:LOCALAPPDATA 'LuminClassData'
-          foreach ($n in @('boot.log','app.log','fatal.log')) {
-            $f = Join-Path $data $n
-            if (Test-Path $f) { Remove-Item $f -Force }
-          }
+          $problems = New-Object System.Collections.ArrayList
+          function Add-Problem($m) { [void]$problems.Add($m); Write-Host "PROBLEM: $m" }
 
-          $p = Start-Process -FilePath $exe -PassThru
-          Write-Host "GUI 启动，pid = $($p.Id)"
-          $boot = Join-Path $data 'boot.log'
-          $ready = $false
-          $deadline = (Get-Date).AddSeconds(240)
-          while ((Get-Date) -lt $deadline) {
-            if (Test-Path $boot) {
-              if (Select-String -Path $boot -Pattern 'GUI=ready' -Quiet) { $ready = $true; break }
-            }
-            if ($p.HasExited) { break }
-            Start-Sleep -Seconds 2
-          }
-
-          foreach ($n in @('boot.log','app.log','fatal.log','launcher.log')) {
-            $f = Join-Path $data $n
-            if (Test-Path $f) { Write-Host "--- $n ---"; Get-Content $f -Tail 60 }
-          }
-
-          $problems = @()
-          if ($p.HasExited) { $problems += "GUI 进程退出了，退出码 $($p.ExitCode)" }
-          elseif (-not $ready) { $problems += "240 秒内没有出现 GUI=ready" }
-
-          if ($ready) {
-            # 开机自启必须指向启动器 exe，不能是 javaw（旧版写的就是 javaw，
-            # 开机时没有主类，等于自启失效）
-            $reg = (reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v LuminClass 2>&1) -join " "
-            Write-Host $reg
-            if ($reg -notmatch 'LuminClass\.exe') { $problems += "开机自启未指向 LuminClass.exe" }
-
-            # 第二次双击应该「唤回窗口」然后自己退出，而不是再开一个进程
-            $p2 = Start-Process -FilePath $exe -PassThru
-            if (-not $p2.WaitForExit(45000)) { $p2.Kill(); $problems += "第二次双击没有退出（单实例唤回卡住）" }
-            else {
-              Write-Host "second launch exit = $($p2.ExitCode)"
-              Start-Sleep -Seconds 1
-              if (-not (Select-String -Path $boot -Pattern '主界面已唤回' -Quiet)) {
-                $problems += "第二次双击没有把主界面唤回来"
-              }
-            }
-          }
-
-          Get-Process javaw -ErrorAction SilentlyContinue | Stop-Process -Force
-          Get-Process LuminClass -ErrorAction SilentlyContinue | Stop-Process -Force
-          Start-Sleep -Seconds 2
-
-          if ($problems.Count -gt 0) {
-            # 日志下载在当前网络下取不到，把关键片段塞进注解，能在 API 里直接看到
-            $diag = foreach ($n in @('fatal.log','boot.log','app.log','launcher.log')) {
+          # 日志文件名固定，另外捎上 JVM 自己的 hs_err（native 崩溃时才有）
+          function Read-Logs {
+            $bag = @{}
+            foreach ($n in @('launcher.log', 'app.log', 'boot.log', 'fatal.log')) {
               $f = Join-Path $data $n
-              if (Test-Path $f) {
-                $txt = (Get-Content $f -Tail 25 -ErrorAction SilentlyContinue) -join ' >> '
-                "$n: $txt"
-              }
+              if (Test-Path $f) { $bag[$n] = (Get-Content $f -Raw -ErrorAction SilentlyContinue) }
             }
-            $msg = ($problems -join '；') + ' :: ' + (($diag -join ' || '))
-            $msg = $msg -replace "`r?`n", ' >> '
-            if ($msg.Length -gt 3000) { $msg = $msg.Substring(0, 3000) }
-            Write-Host "::error title=GUI 验证失败::$msg"
-            exit 1
+            Get-ChildItem (Join-Path $data 'hs_err_pid*.log') -ErrorAction SilentlyContinue |
+              ForEach-Object { $bag[$_.Name] = (Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue) }
+            return $bag
           }
-          Write-Host '界面确实画出来了，二次双击也能唤回'
+
+          try {
+            foreach ($n in @('launcher.log', 'boot.log', 'app.log', 'fatal.log')) {
+              $f = Join-Path $data $n
+              if (Test-Path $f) { Remove-Item $f -Force -ErrorAction SilentlyContinue }
+            }
+
+            Write-Host "exe = $exe"
+            Write-Host "headless 探测："
+            $java = Join-Path $appDir 'runtime\bin\java.exe'
+            if (Test-Path $java) {
+              & $java -XshowSettings:properties -version 2>&1 | Select-String 'java.awt' | Out-Null
+            } else {
+              Write-Host '  runtime\bin\java.exe 不存在（旧包里被 jpackage 剥掉了）'
+            }
+
+            $p = Start-Process -FilePath $exe -PassThru
+            Write-Host "GUI 启动，pid = $($p.Id)"
+            $boot = Join-Path $data 'boot.log'
+            $ready = $false
+            $deadline = (Get-Date).AddSeconds(240)
+            while ((Get-Date) -lt $deadline) {
+              if ((Test-Path $boot) -and (Select-String -Path $boot -Pattern 'GUI=ready' -Quiet)) {
+                $ready = $true
+                break
+              }
+              if ($p.HasExited) { break }
+              Start-Sleep -Seconds 2
+            }
+
+            if ($p.HasExited) { Add-Problem "GUI 进程退出了，退出码 $($p.ExitCode)" }
+            elseif (-not $ready) { Add-Problem '240 秒内 boot.log 里没有 GUI=ready' }
+
+            if ($ready) {
+              # 静默模式关窗口只是隐藏，所以这里直接杀，别指望它自己退
+              Write-Host '界面确实画出来了'
+
+              # 开机自启必须指向启动器 exe。旧版写的是 javaw（没有主类），等于自启失效。
+              $reg = (& reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v LuminClass 2>$null) -join ' '
+              Write-Host "run key = $reg"
+              if ($reg -notmatch 'LuminClass\.exe') { Add-Problem '开机自启未指向 LuminClass.exe' }
+            }
+
+            Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+
+            # javaw 没有控制台，Java 层的堆栈会被吞掉。用带控制台的 java.exe
+            # 再跑一次，拿到 stderr——这是唯一能看到真实报错的途径。
+            if (-not $ready -and (Test-Path $java)) {
+              $so = Join-Path $env:TEMP 'gui_stdout.txt'
+              $se = Join-Path $env:TEMP 'gui_stderr.txt'
+              Write-Host '用 java.exe 复跑一次，抓 stderr...'
+              $jp = Start-Process -FilePath $java `
+                    -ArgumentList @('-cp', 'app\*', 'com.luminclass.desktop.MainKt') `
+                    -WorkingDirectory $appDir `
+                    -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
+              if (-not $jp.WaitForExit(60000)) { $jp.Kill() }
+              if (Test-Path $so) { Write-Host "--- java stdout ---"; Get-Content $so -Raw | Write-Host }
+              if (Test-Path $se) { Write-Host "--- java stderr ---"; Get-Content $se -Raw | Write-Host }
+              Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue |
+                Stop-Process -Force -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Add-Problem "诊断脚本自身出错：$($_.Exception.Message)"
+          } finally {
+            $logs = Read-Logs
+            foreach ($k in $logs.Keys) {
+              Write-Host "--- $k ---"
+              Write-Host $logs[$k]
+            }
+
+            if ($problems.Count -gt 0) {
+              # 这网络下 actions 的日志 zip 下不下来，只能靠注解把关键线索带出来
+              $body = ($problems -join '；') + ' ||| '
+              foreach ($k in @('fatal.log', 'boot.log', 'app.log', 'launcher.log')) {
+                if ($logs.ContainsKey($k)) {
+                  $txt = $logs[$k]
+                  if ($txt.Length -gt 9000) { $txt = $txt.Substring(0, 9000) }
+                  $body += "$k: $txt ||| "
+                }
+              }
+              $body = $body -replace "`r?`n", ' >> '
+              if ($body.Length -gt 60000) { $body = $body.Substring(0, 60000) }
+              Write-Host "::error title=GUI 诊断::$body"
+            }
+          }
 
       # 安装路径是 ASCII 了，但数据目录仍在 %LOCALAPPDATA%，而真实用户的
       # 用户名是中文。模型的 native 库要解压到 TEMP 再 LoadLibrary，

@@ -114,13 +114,18 @@ tasks.matching { it.name.startsWith("createDistributable") }.configureEach {
                 "它在中文路径下会报 Failed to launch JVM")
         }
 
-        val javaw = File(System.getProperty("java.home"), "bin/javaw.exe")
-        val target = File(dir, "runtime/bin/javaw.exe")
-        if (javaw.isFile && target.parentFile.isDirectory) {
-            javaw.copyTo(target, overwrite = true)
-            logger.lifecycle("[launcher] 已补齐 runtime/bin/javaw.exe")
-        } else {
-            logger.warn("[launcher] 警告：无法补齐 javaw.exe（源 ${javaw.absolutePath}）")
+        // javaw 是正常启动用的（无控制台）；java 留着排障用——只有它会把堆栈吐到 stderr，
+        // 现场出问题时能在命令行里看到真实报错，而不是靠猜。
+        val jhome = File(System.getProperty("java.home"), "bin")
+        for (name in listOf("javaw.exe", "java.exe")) {
+            val src = File(jhome, name)
+            val target = File(dir, "runtime/bin/$name")
+            if (src.isFile && target.parentFile.isDirectory) {
+                src.copyTo(target, overwrite = true)
+                logger.lifecycle("[launcher] 已补齐 runtime/bin/$name")
+            } else {
+                logger.warn("[launcher] 警告：无法补齐 $name（源 ${src.absolutePath}）")
+            }
         }
     }
 }

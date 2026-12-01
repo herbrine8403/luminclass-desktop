@@ -1,0 +1,133 @@
+name: diag
+
+# 只干一件事：把「双击能不能出界面」这件事反复测通。
+# 完整 release 流程要跑模型下载和一堆 smoke test（20 分钟），
+# 定位启动问题时太慢，所以拆出这条只有 build + run 的快通道。
+on:
+  workflow_dispatch:
+
+jobs:
+  gui:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '20'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build custom launcher (MSVC)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "找不到 vswhere" }
+          $vs = & $vswhere -latest -products * `
+                -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+
+          Push-Location launcher
+          cmd /c "call `"$vcvars`" >nul && rc /nologo /fo launcher.res launcher.rc"
+          if ($LASTEXITCODE -ne 0) { throw "rc 失败" }
+          Pop-Location
+
+          cmd /c "call `"$vcvars`" >nul && cl /nologo /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS launcher\launcher.c launcher\launcher.res /Fe:launcher\LuminClass.exe /link /SUBSYSTEM:WINDOWS user32.lib"
+          if ($LASTEXITCODE -ne 0) { throw "cl 失败" }
+          Write-Host "launcher = $((Get-Item launcher\LuminClass.exe).Length) 字节"
+
+      - name: Create app image
+        shell: pwsh
+        run: gradle :app:createDistributable --no-daemon --stacktrace
+
+      - name: Stage into Program Files
+        shell: pwsh
+        run: |
+          $dst = Join-Path $env:ProgramFiles 'LuminClass'
+          if (Test-Path $dst) { Remove-Item $dst -Recurse -Force }
+          $src = 'app\build\compose\binaries\main\app\LuminClass'
+          if (-not (Test-Path $src)) { throw "app-image 不存在：$src" }
+          Copy-Item $src $dst -Recurse -Force
+          Get-ChildItem (Join-Path $dst 'runtime\bin') -Filter 'java*.exe' |
+            Select-Object Name, Length | Format-Table
+          Write-Host "exe = $((Get-Item (Join-Path $dst 'LuminClass.exe')).Length) 字节"
+
+      - name: Run GUI and collect logs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $appDir = Join-Path $env:ProgramFiles 'LuminClass'
+          $exe = Join-Path $appDir 'LuminClass.exe'
+          $data = Join-Path $env:LOCALAPPDATA 'LuminClassData'
+          $problems = New-Object System.Collections.ArrayList
+          function Add-Problem($m) { [void]$problems.Add($m); Write-Host "PROBLEM: $m" }
+
+          function Read-Logs {
+            $bag = @{}
+            foreach ($n in @('launcher.log', 'app.log', 'boot.log', 'fatal.log')) {
+              $f = Join-Path $data $n
+              if (Test-Path $f) { $bag[$n] = (Get-Content $f -Raw -ErrorAction SilentlyContinue) }
+            }
+            Get-ChildItem (Join-Path $data 'hs_err_pid*.log') -ErrorAction SilentlyContinue |
+              ForEach-Object { $bag[$_.Name] = (Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue) }
+            return $bag
+          }
+
+          try {
+            if (Test-Path $data) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
+            $p = Start-Process -FilePath $exe -PassThru
+            Write-Host "pid = $($p.Id)"
+            $boot = Join-Path $data 'boot.log'
+            $ready = $false
+            $deadline = (Get-Date).AddSeconds(180)
+            while ((Get-Date) -lt $deadline) {
+              if ((Test-Path $boot) -and (Select-String -Path $boot -Pattern 'GUI=ready' -Quiet)) { $ready = $true; break }
+              if ($p.HasExited) { break }
+              Start-Sleep -Seconds 2
+            }
+            if ($p.HasExited) { Add-Problem "进程退出，退出码 $($p.ExitCode)" }
+            elseif (-not $ready) { Add-Problem '180 秒内没有 GUI=ready' }
+            else { Write-Host 'GUI=ready，界面出来了' }
+
+            Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+
+            if (-not $ready) {
+              $java = Join-Path $appDir 'runtime\bin\java.exe'
+              if (Test-Path $java) {
+                $so = Join-Path $env:TEMP 'gui_stdout.txt'
+                $se = Join-Path $env:TEMP 'gui_stderr.txt'
+                $jp = Start-Process -FilePath $java `
+                      -ArgumentList @('-cp', 'app\*', 'com.luminclass.desktop.MainKt') `
+                      -WorkingDirectory $appDir `
+                      -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
+                if (-not $jp.WaitForExit(60000)) { $jp.Kill() }
+                if (Test-Path $so) { Write-Host '--- java stdout ---'; Get-Content $so -Raw | Write-Host }
+                if (Test-Path $se) { Write-Host '--- java stderr ---'; Get-Content $se -Raw | Write-Host }
+                Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+              } else {
+                Add-Problem 'runtime\bin\java.exe 不存在，拿不到 stderr'
+              }
+            }
+          } catch {
+            Add-Problem "脚本出错：$($_.Exception.Message)"
+          } finally {
+            $logs = Read-Logs
+            foreach ($k in $logs.Keys) { Write-Host "--- $k ---"; Write-Host $logs[$k] }
+            if ($problems.Count -gt 0) {
+              $body = ($problems -join '；') + ' ||| '
+              foreach ($k in @('fatal.log', 'boot.log', 'app.log', 'launcher.log')) {
+                if ($logs.ContainsKey($k)) {
+                  $txt = $logs[$k]
+                  if ($txt.Length -gt 12000) { $txt = $txt.Substring(0, 12000) }
+                  $body += "$k: $txt ||| "
+                }
+              }
+              $body = $body -replace "`r?`n", ' >> '
+              if ($body.Length -gt 60000) { $body = $body.Substring(0, 60000) }
+              Write-Host "::error title=GUI 诊断::$body"
+              exit 1
+            }
+          }
