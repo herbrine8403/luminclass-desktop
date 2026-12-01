@@ -93,6 +93,32 @@ jobs:
             Get-ChildItem (Join-Path $appDir 'runtime\bin') -Filter 'java*.exe' -ErrorAction SilentlyContinue |
               ForEach-Object { Log "runtime/bin/$($_.Name) = $($_.Length) 字节" }
 
+            # 先试不经 jpackage 直接跑（gradle run），和打包版对照：
+            # 两边都崩 = 依赖/环境问题；只有打包版崩 = 打包丢了 native 库。
+            if (Test-Path $data) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
+            Log '--- 尝试 gradle run（不经 jpackage）---'
+            $job = Start-Job -ScriptBlock {
+              Set-Location $using:PWD
+              gradle :app:run --no-daemon 2>&1
+            }
+            $bootG = Join-Path $data 'boot.log'
+            $okG = $false
+            for ($i = 0; $i -lt 50; $i++) {
+              if ((Test-Path $bootG) -and (Select-String -Path $bootG -Pattern 'GUI=ready' -Quiet)) { $okG = $true; break }
+              Start-Sleep -Seconds 2
+            }
+            Log "gradle run ready = $okG"
+            if (Test-Path $bootG) { Log ('boot.log: ' + (((Get-Content $bootG -Tail 12) -join ' >> '))) }
+            Get-Process javaw, java -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Stop-Job $job -ErrorAction SilentlyContinue
+            Receive-Job $job -ErrorAction SilentlyContinue | Select-Object -Last 25 | ForEach-Object { Log "  run: $_" }
+            Remove-Job $job -Force -ErrorAction SilentlyContinue
+
+            # app 目录清单：native 库到底在不在、大小对不对
+            Log '--- app 目录 ---'
+            Get-ChildItem (Join-Path $appDir 'app') -ErrorAction SilentlyContinue |
+              Sort-Object Name | ForEach-Object { Log ("  {0,-70} {1,12}" -f $_.Name, $_.Length) }
+
             if (Test-Path $data) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
             $p = Start-Process -FilePath $exe -PassThru
             Log "pid = $($p.Id)"
@@ -117,12 +143,19 @@ jobs:
                 $so = Join-Path $env:TEMP 'gui_stdout.txt'
                 $se = Join-Path $env:TEMP 'gui_stderr.txt'
                 $jp = Start-Process -FilePath $java `
-                      -ArgumentList @('-cp', 'app\*', 'com.luminclass.desktop.MainKt') `
+                      -ArgumentList @('-verbose:jni', '-Dskiko.log.level=DEBUG', '-cp', 'app\*', 'com.luminclass.desktop.MainKt') `
                       -WorkingDirectory $appDir `
                       -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
                 if (-not $jp.WaitForExit(60000)) { $jp.Kill() }
                 if (Test-Path $so) { Log '--- java stdout ---'; Log ((Get-Content $so -Raw) -replace "`r`n", " >> ") }
-                if (Test-Path $se) { Log '--- java stderr ---'; Log ((Get-Content $se -Raw) -replace "`r`n", " >> ") }
+                if (Test-Path $se) {
+                  $err = Get-Content $se -Raw
+                  Log '--- java stderr ---'
+                  Log ($err -replace "`r`n", ' >> ')
+                  # -verbose:jni 会打出每个 native 方法绑到了哪个库，专门挑出来看
+                  ($err -split "`r?`n") | Where-Object { $_ -match 'skiko|Dynamic-linking|Loaded|library' } |
+                    Select-Object -First 40 | ForEach-Object { Log "  jni: $_" }
+                }
                 Log "java 退出码 = $($jp.ExitCode)"
                 Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
               } else {
