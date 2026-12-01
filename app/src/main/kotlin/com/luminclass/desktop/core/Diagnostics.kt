@@ -3,6 +3,7 @@ package com.luminclass.desktop.core
 import com.luminclass.desktop.audio.AudioCapture
 import com.luminclass.desktop.bridge.BridgeClient
 import com.luminclass.desktop.config.AppConfig
+import com.luminclass.desktop.model.ModelManager
 import com.luminclass.desktop.session.SessionStore
 import java.io.File
 import java.time.LocalDate
@@ -60,6 +61,8 @@ object Diagnostics {
             sb.appendLine("className=${c.className} classId=${c.classId} teacher=${c.teacher}")
             sb.appendLine("silent=${c.silent} autoStart=${c.autoStart} screenshots=${c.screenshots} " +
                 "interval=${c.screenshotIntervalSec}s saveAudio=${c.saveAudio}")
+            sb.appendLine("model=${ModelManager.label(ModelManager.activeDir())} " +
+                "dir=${ModelManager.activeDir()?.absolutePath ?: "未找到"}")
             sb.appendLine("modelUrl=${c.modelUrl}")
             sb.appendLine("serverUrl=${c.serverUrl} serverKey=${mask(c.serverKey)}")
             sb.appendLine("agnes.baseUrl=${c.agnes.baseUrl} model=${c.agnes.model} " +

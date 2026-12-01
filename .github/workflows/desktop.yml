@@ -385,25 +385,25 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}\.models
-          key: asr-zh14-v1
+          key: asr-xasr-v1
 
       - name: Ensure ASR model
         shell: pwsh
         run: |
-          $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
+          $dir = Join-Path "${{ github.workspace }}" ".models\xasr"
           if (-not (Test-Path (Join-Path $dir 'tokens.txt'))) {
-            $url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23.tar.bz2'
+            $url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2'
             curl.exe -fL --retry 3 --max-time 600 -o model.tar.bz2 $url
             tar -xjf model.tar.bz2
             New-Item -ItemType Directory -Force -Path $dir | Out-Null
-            Copy-Item '.\sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23\*' $dir -Recurse -Force
+            Copy-Item '.\sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05\*' $dir -Recurse -Force
           }
           Get-ChildItem $dir -Name
 
       - name: Smoke test (transcribe)
         shell: pwsh
         run: |
-          $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
+          $dir = Join-Path "${{ github.workspace }}" ".models\xasr"
           $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
           $wav = Join-Path $dir 'test_wavs\0.wav'
           $p = Start-Process -FilePath $exe -ArgumentList @('--transcribe', $dir, $wav) -PassThru -Wait
@@ -415,7 +415,7 @@ jobs:
       - name: Smoke test (full pipeline)
         shell: pwsh
         run: |
-          $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
+          $dir = Join-Path "${{ github.workspace }}" ".models\xasr"
           $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
           $wav = Join-Path $dir 'test_wavs\0.wav'
           $p = Start-Process -FilePath $exe -ArgumentList @('--pipeline-test', $wav, $dir) -PassThru -Wait
@@ -427,7 +427,7 @@ jobs:
       - name: Smoke test (recording session)
         shell: pwsh
         run: |
-          $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
+          $dir = Join-Path "${{ github.workspace }}" ".models\xasr"
           $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
           $wav = Join-Path $dir 'test_wavs\0.wav'
           $p = Start-Process -FilePath $exe -ArgumentList @('--session-test', $wav, $dir) -PassThru -Wait
@@ -548,7 +548,7 @@ jobs:
             **功能（M1）**
             - 麦克风采集 → 能量 VAD → 流式识别 → 分句落盘，断电最多丢 15 秒
             - 静音段不送识别器；一句一 reset，连开 8 小时不涨内存
-            - 首启下载语音模型（断点续传），也可手动放入 `models/zh14`
+            - 首启下载语音模型（断点续传），也可手动放入 `models/xasr`
             - 定时截屏 + 64 位 dHash 去重
             - 课后单课 AI 摘要、上传服务端；断网自动重试
             - 读 ClassIsland 课堂状态（插件不可用时回退固定课表）

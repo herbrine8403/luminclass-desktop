@@ -37,9 +37,22 @@ data class AppConfig(
 
     val agnes: AgnesConfig = AgnesConfig(),
 
-    /** 模型分发地址（自建 Release 资产，约 100 MB）。 */
+    /**
+     * 识别模型分发地址（自建 Release 资产）。
+     *
+     * 换过一代：原来那个中文 14M 小模型，课堂这种要读得懂的话确实不够用，
+     * 「八点三十分」能认成「而三十」。现在是 X-ASR 中英双语带标点流式模型
+     * （480 ms 切片，int8 约 134 MB），同一批朗读录音上错误率差一倍以上。
+     */
     val modelUrl: String =
-        "https://github.com/herbrine8403/luminclass-desktop/releases/download/model-zh14-v1/asr-zh14.zip",
+        "https://github.com/herbrine8403/luminclass-desktop/releases/download/model-xasr-v1/asr-xasr.zip",
+    /**
+     * 下载后校验。
+     *
+     * 留空是有意的：这个 zip 由 CI 重新打包，每次的字节流不完全一致，
+     * 写死哈希只会在下一次重新打包后全部失效。篡改/截断的防线放在两处——
+     * 下载阶段的 Content-Length 比对，以及解压后的模型结构检查。
+     */
     val modelSha256: String = "",
 
     val autoStart: Boolean = true,

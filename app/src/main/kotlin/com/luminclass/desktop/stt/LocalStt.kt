@@ -41,8 +41,12 @@ class LocalStt private constructor(
 
         /** 把缓冲里剩余的帧推完，然后取结果。 */
         fun finish(): String {
+            // 尾巴会丢字。流式 transducer 在 inputFinished 之后就不再往外吐 token，
+            // 可最后一两个字还压在最后几帧里——「……是星期三」收成「……是」。
+            // 补 1 秒静音再收口，让模型把话说完。
+            stream.acceptWaveform(FloatArray(SAMPLE_RATE), SAMPLE_RATE)
             stream.inputFinished()
-            repeat(16) { drain() }
+            drain()
             return text()
         }
 
@@ -75,6 +79,16 @@ class LocalStt private constructor(
 
         const val SAMPLE_RATE = 16000
 
+        /**
+         * 两代模型的架构不一样，传错会直接崩在加载阶段。
+         *
+         * 老的 14M 中文模型是标准 zipformer；X-ASR 是 zipformer2，
+         * encoder 元数据里没有 attention_dims，用 zipformer 去解就是
+         * `'attention_dims' does not exist in the metadata`。
+         */
+        private fun modelTypeOf(dir: File): String =
+            if (dir.name.contains("xasr") || dir.name.contains("x-asr")) "zipformer2" else "zipformer"
+
         fun isModelDir(dir: File): Boolean = dir.isDirectory &&
             dir.listFiles()?.any { ENCODER.matches(it.name) } == true &&
             File(dir, "tokens.txt").isFile
@@ -102,7 +116,7 @@ class LocalStt private constructor(
                 )
                 .setTokens(File(modelDir, "tokens.txt").absolutePath)
                 .setNumThreads(threads)
-                .setModelType("zipformer")
+                .setModelType(modelTypeOf(modelDir))
                 .setDebug(false)
                 .build()
 

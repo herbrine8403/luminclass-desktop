@@ -90,13 +90,13 @@ fun main(args: Array<String>) {
 
         args.firstOrNull() == "--pipeline-test" -> {
             val wav = File(args.getOrNull(1) ?: "")
-            val modelDir = args.getOrNull(2)?.let(::File) ?: ModelManager.modelDir()
+            val modelDir = args.getOrNull(2)?.let(::File) ?: ModelManager.activeDir() ?: ModelManager.primaryDir()
             exitProcess(PipelineTest.run(wav, modelDir))
         }
 
         args.firstOrNull() == "--session-test" -> {
             val wav = File(args.getOrNull(1) ?: "")
-            val modelDir = args.getOrNull(2)?.let(::File) ?: ModelManager.modelDir()
+            val modelDir = args.getOrNull(2)?.let(::File) ?: ModelManager.activeDir() ?: ModelManager.primaryDir()
             exitProcess(SessionTest.run(wav, modelDir))
         }
 
@@ -117,7 +117,7 @@ fun main(args: Array<String>) {
 
         args.firstOrNull() == "--ensure-model" -> {
             val cfg = AppConfig.load()
-            val dir = ModelManager.ensure(cfg.modelUrl, cfg.modelSha256) { p, m ->
+            val dir = ModelManager.ensure(ModelManager.PRIMARY, cfg.modelUrl, cfg.modelSha256) { p, m ->
                 println("$m (${(p * 100).toInt()}%)")
             }
             val log = File(Paths.data, "model.log")

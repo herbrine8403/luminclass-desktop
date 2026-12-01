@@ -69,13 +69,17 @@ class StreamingTranscriber(
     }
 
     /**
-     * 识别结果里会混进标点与空格；中文之间不需要空格，
-     * 但英文单词之间要保留。这里只压掉中文两侧的空格和重复标点。
+     * 识别结果里每个 token 都带前导空格，中文之间不该有空格，英文单词之间必须留。
+     *
+     * 只在「空格两边都是中文或中文标点」时才压掉。早先是无条件压，
+     * 结果中英混排的句子被粘成「是Monday，today is 礼拜二」，读起来费劲。
      */
     private fun clean(text: String): String = text
         .replace(Regex("\\s+"), " ")
-        .replace(Regex("([\\u4e00-\\u9fa5])\\s+"), "$1")
-        .replace(Regex("\\s+([\\u4e00-\\u9fa5])"), "$1")
+        .replace(
+            Regex("([\\u4e00-\\u9fa5，。！？、；：])\\s+(?=[\\u4e00-\\u9fa5，。！？、；：])"),
+            "$1"
+        )
         .replace(Regex("([，。！？、])\\1+"), "$1")
         .trim()
 

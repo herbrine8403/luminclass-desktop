@@ -1,35 +1,61 @@
 name: model
 
-# 只做一次：把 sherpa 官方 tar.bz2 转成 zip，挂到固定标签的 Release 上，
-# 供客户端首启下载（客户端用 java.util.zip 解压，不引第三方压缩库）。
+# 把上游的 tar.bz2 重新打成 zip，传到本仓库的 Release。
+#
+# 为什么不在这里直接传：开发机的出口走代理，uploads.github.com 一律 502，
+# 131 MB 的包里连 5 字节的测试文件也传不上去。runner 在 GitHub 内网，没这个问题。
+# 为什么打成 zip：Java 没有内置 bzip2，程序端只认 zip，不引入额外依赖。
+
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  publish:
-    runs-on: windows-latest
-    permissions:
-      contents: write
+  pack:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Download and repack
-        shell: pwsh
+      - name: Download upstream model
         run: |
-          $url = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23.tar.bz2'
-          curl.exe -fL --retry 3 --max-time 900 -o model.tar.bz2 $url
-          tar -xjf model.tar.bz2
-          $src = 'sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23'
-          if (-not (Test-Path $src)) { throw "解压目录不存在" }
-          Compress-Archive -Path "$src/*" -DestinationPath asr-zh14.zip -Force
-          Get-Item asr-zh14.zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
-          Get-FileHash asr-zh14.zip -Algorithm SHA256 | Select-Object Hash
+          set -euo pipefail
+          URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2"
+          curl -fL --retry 5 --retry-delay 5 -o model.tar.bz2 "$URL"
+          echo "upstream sha256 = $(sha256sum model.tar.bz2 | awk '{print $1}')"
+          echo "expect  sha256 = fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74"
+          tar xjf model.tar.bz2
 
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: model-zh14-v1
-          name: ASR model zh14
-          body: |
-            sherpa-onnx streaming-zipformer-zh-14M（int8）打包成 zip，供 LuminClass 首启下载。
-            上游：https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models
-          files: asr-zh14.zip
+      - name: Repack as zip
+        run: |
+          set -euo pipefail
+          SRC=sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05
+          # 只带推理要用的五个文件；test_wavs 三四十兆，对用户没用
+          ( cd "$SRC" && zip -1 -q ../asr-xasr.zip \
+              encoder.int8.onnx decoder.onnx joiner.int8.onnx tokens.txt bpe.model )
+          ls -l asr-xasr.zip
+          echo "zip sha256 = $(sha256sum asr-xasr.zip | awk '{print $1}')"
+          # 用户端靠这个判断下载有没有被截断
+          test "$(stat -c%s asr-xasr.zip)" -gt 100000000
+
+      - name: Publish release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG=model-xasr-v1
+          gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1 || \
+            gh release create "$TAG" --repo "$REPO" \
+              --title "语音模型 X-ASR 480ms（中英带标点）" \
+              --notes "LuminClass 0.2.8 起的识别模型。
+
+          X-ASR 中英双语 zipformer2 流式 transducer，480 ms 切片，int8 量化。
+
+          原始文件来自 sherpa-onnx 官方发布：
+          sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2
+          原包 SHA-256：fa5f63d618e5a01526e275a358bb7772e403f84808a4769fba52cffd8160bf74
+
+          本包仅去掉 test_wavs 后重新打包为 zip，模型权重未做任何改动。Apache-2.0。"
+          gh release upload "$TAG" asr-xasr.zip --repo "$REPO" --clobber
+          gh release view "$TAG" --repo "$REPO" --json assets \
+            --jq '.assets[] | "\(.name)  \(.size) bytes"'

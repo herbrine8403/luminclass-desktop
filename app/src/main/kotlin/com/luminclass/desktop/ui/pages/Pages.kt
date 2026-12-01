@@ -220,7 +220,7 @@ private fun StatusLine(state: Engine.State) {
         Spacer(Modifier.width(12.dp))
         Text(
             buildString {
-                append(if (state.modelReady) "本地识别就绪" else state.modelMessage.ifBlank { "准备中" })
+                append(state.modelMessage.ifBlank { if (state.modelReady) "本地识别就绪" else "准备中" })
                 if (state.bridgeOnline) {
                     append(" · ClassIsland 已连接")
                     append(if (state.bridgePhase == "lesson") "（上课中）" else "（当前未上课）")
@@ -307,7 +307,12 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
                     else -> "已连接 · 当前未上课"
                 }
             )
-            InfoRow("模型", if (state.modelReady) ModelManager.modelDir().absolutePath else state.modelMessage)
+            InfoRow(
+                "模型",
+                if (state.modelReady) {
+                    "${ModelManager.label(ModelManager.activeDir())} · ${ModelManager.activeDir()?.absolutePath.orEmpty()}"
+                } else state.modelMessage
+            )
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!state.recording) {
@@ -610,7 +615,7 @@ fun SettingsPage(engine: Engine, state: Engine.State) {
             Spacer(Modifier.height(16.dp))
 
             SectionCard("模型与诊断") {
-                InfoRow("模型目录", ModelManager.modelDir().absolutePath)
+                InfoRow("模型目录", ModelManager.activeDir()?.absolutePath ?: "未找到")
                 InfoRow("模型状态", if (state.modelReady) "就绪" else state.modelMessage)
                 InfoRow("桥接", if (state.bridgeOnline) "已连接" else "未连接")
                 Spacer(Modifier.height(12.dp))

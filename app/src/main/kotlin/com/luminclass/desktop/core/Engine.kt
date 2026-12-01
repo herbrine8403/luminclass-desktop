@@ -11,6 +11,7 @@ import com.luminclass.desktop.session.LessonState
 import com.luminclass.desktop.session.RecordingSession
 import com.luminclass.desktop.session.SessionStore
 import com.luminclass.desktop.stt.LocalStt
+import java.io.File
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.util.concurrent.Executors
@@ -64,6 +65,9 @@ class Engine(@Volatile var config: AppConfig) {
      * 表现成「闪一下就停了」。
      */
     private var manualSession = false
+
+    /** 新模型下好了但当时正在录课，等这节课收尾再换上。 */
+    private var pendingModelSwitch = false
 
     /** 心跳日志节流，避免每 2 秒刷一行把日志撑爆。 */
     private var lastTickLog = 0L
@@ -226,40 +230,87 @@ class Engine(@Volatile var config: AppConfig) {
 
     // ---------------------------------------------------------------- 模型
 
+    /**
+     * 准备识别模型。
+     *
+     * 顺序是「先能上课，再谈更准」：机器上还有任何一套能用的模型就先加载上，
+     * 再在后台换新的。以前是「没模型就阻塞下载」，下载一失败整个软件就是块砖——
+     * 老师站在讲台上开不了课，这个代价比识别错几个字大得多。
+     */
     private fun ensureModel() {
-        if (ModelManager.isReady()) {
-            loadStt()
+        val existing = ModelManager.activeDir()
+        if (existing != null) {
+            loadStt(existing)
+            if (existing == ModelManager.primaryDir()) return
+            // 有旧模型能上课，就别占着主循环去下 134 MB——
+            // 主循环是 2 秒一次的课表判定，卡在这里连「该下课了」都收不到。
+            Thread({ upgradeModel(blocking = false) }, "luminclass-model-upgrade")
+                .apply { isDaemon = true }.start()
             return
         }
-        update { it.copy(phase = "准备模型", modelMessage = "开始下载语音模型…") }
-        val dir = ModelManager.ensure(config.modelUrl, config.modelSha256) { p, msg ->
-            update { it.copy(modelProgress = p, modelMessage = msg) }
-        }
-        if (dir != null) {
-            loadStt()
+        upgradeModel(blocking = true)
+    }
+
+    /** 下载主模型（X-ASR），成功后热切换。 */
+    private fun upgradeModel(blocking: Boolean) {
+        if (blocking) {
+            update { it.copy(phase = "准备模型", modelMessage = "首次启动，下载语音模型（约 134 MB）…") }
         } else {
-            update { it.copy(phase = "模型不可用", modelMessage = "语音模型未就绪，可在设置里重试或手动放入 models/zh14") }
+            update { it.copy(modelMessage = "后台下载更准的识别模型（约 134 MB），下好自动启用") }
+        }
+
+        val dir = ModelManager.ensure(
+            ModelManager.PRIMARY, config.modelUrl, config.modelSha256
+        ) { p, msg -> update { it.copy(modelProgress = p, modelMessage = msg) } }
+
+        if (dir == null) {
+            Paths.log("engine", "主模型准备失败，继续用现有模型")
+            update {
+                if (blocking) {
+                    it.copy(
+                        phase = "模型不可用",
+                        modelMessage = "语音模型未就绪：可在设置里重试，或手动把模型放进 models/${ModelManager.PRIMARY}"
+                    )
+                } else {
+                    it.copy(modelMessage = "新模型没下成，继续用旧模型（不影响上课）")
+                }
+            }
+            return
+        }
+
+        Paths.log("engine", "主模型就绪: ${dir.absolutePath}")
+        if (state.recording) {
+            // 课上正在录，这时候换识别器等于把手里那支笔抽走。
+            // 记下来，等这节课收尾再换。
+            pendingModelSwitch = true
+            update { it.copy(modelMessage = "新模型已就绪，下课后自动启用") }
+        } else {
+            loadStt(dir, force = true)
         }
     }
 
-    private fun loadStt() {
-        if (stt != null) return
-        val dir = ModelManager.modelDir()
-        if (!LocalStt.isModelDir(dir)) return
-        update { it.copy(phase = "加载识别器", modelMessage = "加载本地模型…") }
-        runCatching { LocalStt.open(dir) }
-            .onSuccess {
-                stt = it
+    private fun loadStt(dir: File? = ModelManager.activeDir(), force: Boolean = false) {
+        val target = dir ?: return
+        if (stt != null && !force) return
+        if (!LocalStt.isModelDir(target)) return
+        update { it.copy(phase = "加载识别器", modelMessage = "加载 ${ModelManager.label(target)}…") }
+        runCatching { LocalStt.open(target) }
+            .onSuccess { fresh ->
+                val old = stt
+                stt = fresh
+                if (old != null && old !== fresh) runCatching { old.close() }
                 update { s ->
                     s.copy(
                         phase = "待机", modelReady = true, modelProgress = 1f,
-                        modelMessage = "本地识别就绪", aiConfigured = AgnesClient(config.agnes).isConfigured(),
+                        modelMessage = "识别模型 · ${ModelManager.label(target)}",
+                        aiConfigured = AgnesClient(config.agnes).isConfigured(),
                         serverConfigured = HubClient(config.serverUrl, config.serverKey).isConfigured()
                     )
                 }
+                Paths.log("engine", "识别模型已加载: ${ModelManager.label(target)} (${target.absolutePath})")
             }
             .onFailure {
-                Paths.log("engine", "模型加载失败: ${it.message}")
+                Paths.log("engine", "模型加载失败(${target.name}): ${it.message}")
                 update { s -> s.copy(phase = "模型不可用", modelMessage = "加载失败: ${it.message}") }
             }
     }
@@ -336,6 +387,12 @@ class Engine(@Volatile var config: AppConfig) {
         }
         Paths.log("engine", "结束录制 ${rec.id}（$reason；${rec.speechMs / 1000}s 语音，${rec.segments.size} 句）")
         postPool.submit { summarizeThenUpload(rec) }
+
+        // 下好了但被录制挡下的模型切换，趁现在换上
+        if (pendingModelSwitch) {
+            pendingModelSwitch = false
+            loadStt(ModelManager.primaryDir(), force = true)
+        }
     }
 
     // ---------------------------------------------------------------- 课后处理

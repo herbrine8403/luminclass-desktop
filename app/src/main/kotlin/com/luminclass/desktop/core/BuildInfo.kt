@@ -8,5 +8,5 @@ package com.luminclass.desktop.core
  * 退出日志里都有。CI 会校验它和 build.gradle.kts / .iss / .rc 一致。
  */
 object BuildInfo {
-    const val VERSION = "0.2.7"
+    const val VERSION = "0.2.8"
 }
