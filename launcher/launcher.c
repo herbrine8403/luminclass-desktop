@@ -225,6 +225,30 @@ static void setSoftwareFlag(void)
     CloseHandle(h);
 }
 
+/* 「界面确实画出来了」的凭证，由 JVM 侧 markGuiReady() 写。
+ *
+ * 为什么不能只看退出码：Compose 在组合期遇到异常时只打印一行
+ * "Error was captured in composition."，然后把 application 正常结束，
+ * 进程退出码是 0。启动器若拿 0 当成功，用户看到的就是「双击一下，
+ * 屏幕什么都不变，也没有任何提示」——这句抱怨我们收过两次了。 */
+static BOOL guiReady(void)
+{
+    wchar_t path[MAX_PATH_LONG];
+    if (!dataDir(path, MAX_PATH_LONG))
+        return FALSE;
+    wcscat(path, L"\\gui-ready.flag");
+    return fileExists(path);
+}
+
+static void clearGuiReady(void)
+{
+    wchar_t path[MAX_PATH_LONG];
+    if (!dataDir(path, MAX_PATH_LONG))
+        return;
+    wcscat(path, L"\\gui-ready.flag");
+    DeleteFileW(path);
+}
+
 static BOOL spawn(const wchar_t *dir, wchar_t *cmd, HANDLE out, HANDLE in, PROCESS_INFORMATION *pi)
 {
     STARTUPINFOW si;
@@ -322,6 +346,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
     HANDLE appLog = openLog(L"app.log", FALSE);
     HANDLE nul = openNul();
 
+    /* 每次双击都清掉上一次的凭证，否则「上次成功过」会掩盖这次的白屏 */
+    clearGuiReady();
+
     BOOL flag = softwareFlag();
     appendLog(flag ? L"[launcher] 上次用的是软件渲染，本次直接沿用"
                    : L"[launcher] 使用默认渲染器");
@@ -341,7 +368,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
 
     DWORD wait = WaitForSingleObject(pi.hProcess, GUI_TIMEOUT_MS);
     if (wait == WAIT_TIMEOUT) {
-        /* 正常：界面已经起来，进程常驻（关窗口只隐藏不退出） */
+        /* 25 秒还活着：界面已经起来，进程常驻（关窗口只隐藏不退出） */
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         if (appLog != INVALID_HANDLE_VALUE)
@@ -358,26 +385,33 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
     if (appLog != INVALID_HANDLE_VALUE)
         CloseHandle(appLog);
 
-    /* exit 0 说明是「已有实例」主动让位，或者用户自己退出了，不算失败 */
-    if (code == 0) {
-        appendLog(L"[launcher] 子进程正常退出（可能已有实例在运行）");
+    /* 成功 = 退出码 0 且确实写下了界面就绪标记。
+     * 后半句不能省：没有它，Compose 吞掉异常后的 exit 0 会被当成启动成功。 */
+    if (code == 0 && guiReady()) {
+        appendLog(L"[launcher] 子进程正常退出（已有实例在跑，或用户主动关掉了）");
         if (nul != INVALID_HANDLE_VALUE)
             CloseHandle(nul);
         return 0;
     }
 
-    logUnsigned(L"[launcher] 启动失败，退出码=", code);
+    if (code == 0) {
+        appendLog(L"[launcher] 退出码 0 但界面没出来：组合异常被 Compose 吞掉了");
+        code = 5;
+    } else {
+        logUnsigned(L"[launcher] 启动失败，退出码=", code);
+    }
 
     if (flag) {
-        /* 已经是软件渲染还挂，多半不是渲染的问题，别再无谓重试一遍 */
+        /* 已经是软件渲染还起不来，多半与渲染无关，别让老师再等一轮 */
         static wchar_t tail[TAIL_BYTES + 64];
         logTail(L"app.log", tail, TAIL_BYTES);
         if (nul != INVALID_HANDLE_VALUE)
             CloseHandle(nul);
-        return fail(L"软件渲染下也没能启动。", (int)code, tail);
+        return fail(L"软件渲染下界面也没能出现。", (int)code, tail);
     }
 
-    appendLog(L"[launcher] 可能是显卡渲染问题，改用软件渲染重试");
+    appendLog(L"[launcher] 换软件渲染重试一次");
+    clearGuiReady();
 
     HANDLE retryLog = openLog(L"app.log", TRUE);
     static wchar_t retry[CMD_MAX_LEN];
@@ -415,22 +449,24 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
     if (nul != INVALID_HANDLE_VALUE)
         CloseHandle(nul);
 
-    if (code2 == 0) {
+    if (code2 == 0 && guiReady()) {
         appendLog(L"[launcher] 软件渲染重试时子进程正常退出（已有实例）");
         return 0;
     }
 
     {
         static wchar_t tail[TAIL_BYTES + 64];
-        wchar_t detail[256];
-        wcscpy(detail, L"硬件渲染和软件渲染都没能启动（退出码 ");
-        {
+        wchar_t detail[320];
+        if (code2 == 0)
+            wcscpy(detail, L"程序启动了，但界面始终没有出现");
+        else {
             wchar_t num[16];
+            wcscpy(detail, L"硬件渲染和软件渲染都没能启动（退出码 ");
             wsprintfW(num, L"%u", (unsigned)code2);
             wcscat(detail, num);
+            wcscat(detail, L"）");
         }
-        wcscat(detail, L"）");
         logTail(L"app.log", tail, TAIL_BYTES);
-        return fail(detail, (int)code2, tail);
+        return fail(detail, code2 == 0 ? 5 : (int)code2, tail);
     }
 }

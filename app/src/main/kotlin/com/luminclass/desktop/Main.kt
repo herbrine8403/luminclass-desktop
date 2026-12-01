@@ -116,6 +116,8 @@ private fun runGui(): Int {
         val ack = runCatching { SingleInstance.requestShow() }.getOrDefault(false)
         bootLog("第二个实例：请求显示主界面，应答=$ack")
         if (!ack) reportStaleInstance()
+        // 界面已经由常驻实例显示着了，对启动器来说这就是「有界面」
+        markGuiReady()
         return 0
     }
 
@@ -133,7 +135,13 @@ private fun runGui(): Int {
             var windowVisible by remember { mutableStateOf(true) }
 
             DisposableEffect(Unit) {
-                engine.start()
+                // 任何一个子系统（Hub 客户端、麦克风、模型）起不来，都不该让整个界面
+                // 下不来台：Compose 会把组合期的异常吞成 "Error was captured in
+                // composition."，进程照样 exit 0，用户看到的就是一片什么都没有。
+                runCatching { engine.start() }.onFailure {
+                    bootLog("engine.start 失败: ${it::class.simpleName}: ${it.message}")
+                    Paths.log("engine", "start 失败: ${it.message}")
+                }
                 onDispose {
                     engine.stop()
                     instance.close()
@@ -170,8 +178,10 @@ private fun runGui(): Int {
                 icon = appIcon
             ) {
                 LaunchedEffect(Unit) {
-                    // CI 靠这行确认"界面真的画出来了"，而不是进程活着就算过
-                    bootLog("GUI=ready")
+                    // 界面真的画出来了。除了写日志，还要落一个 flag 文件：
+                    // 启动器只看退出码会被 Compose 骗（组合异常 → exit 0），
+                    // 有了这个文件才能区分「真出界面」和「白屏后静默退出」。
+                    markGuiReady()
                 }
                 LuminClassTheme {
                     LuminClassApp(engine)
@@ -185,6 +195,19 @@ private fun runGui(): Int {
         reportFatal("GUI 启动失败", t, interactive = true)
         2
     }
+}
+
+/**
+ * 「界面确实出来了」的凭证，给启动器看。
+ *
+ * 为什么需要它：Compose 在组合期抛异常时只打印 "Error was captured in
+ * composition."，然后把 application 正常结束掉，进程退出码是 0。启动器
+ * 如果只看退出码，就会把「白屏后悄悄退出」当成启动成功，用户那边就是
+ * 双击一下，什么都不发生，也没有任何提示。
+ */
+internal fun markGuiReady() {
+    runCatching { File(Paths.data, "gui-ready.flag").writeText(System.currentTimeMillis().toString()) }
+    bootLog("GUI=ready")
 }
 
 /** 写启动引导日志：从双击到界面出现的每一步都留痕，避免"没反应"无从下手。 */

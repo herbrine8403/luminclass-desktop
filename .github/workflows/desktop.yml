@@ -114,7 +114,10 @@ jobs:
           $release = "app/build/compose/binaries/main/app/LuminClass/runtime/release"
           if (-not (Test-Path $release)) { throw "runtime/release 不存在" }
           $rel = Get-Content $release -Raw
-          foreach ($m in @('java.desktop', 'jdk.unsupported', 'java.logging')) {
+          # java.net.http 是 0.2.2 栽的那个：HubClient 一构造就 NoClassDefFoundError，
+          # Compose 把组合异常吞掉、进程还 exit 0，表现成「双击没反应」。
+          # 只要代码里出现 java.net.http.* / com.sun.net.httpserver，就必须在这儿列出来。
+          foreach ($m in @('java.desktop', 'java.net.http', 'jdk.unsupported', 'java.logging', 'java.naming')) {
             if ($rel -notmatch [regex]::Escape($m)) { throw "runtime 缺少模块 $m（界面会起不来）" }
           }
           Write-Host '启动器、javaw 与 java.desktop 模块均已就位'
@@ -209,7 +212,6 @@ jobs:
       # 日志全丢。所以这里显式 Continue，并且把收集日志放在 finally 里。
       - name: Verify GUI actually opens a window
         id: gui
-        continue-on-error: true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'

@@ -46,7 +46,7 @@ compose.desktop {
             // 交付物必须是 .exe 安装包（jpackage 的 exe 类型，Windows 上由 WiX 生成）
             targetFormats(TargetFormat.Exe)
             packageName = "LuminClass"
-            packageVersion = "0.2.2"
+            packageVersion = "0.2.3"
             description = "LuminClass Desktop"
             vendor = "LuminClass"
             copyright = "© 2026 LuminClass"
@@ -62,6 +62,11 @@ compose.desktop {
                 "java.logging",
                 "java.management",
                 "java.naming",
+                // HttpClient（HubClient / AgnesClient）就在这个模块里。
+                // 漏了它的表现和这次一模一样：jdeps 按静态引用推不出来，
+                // 一构造 HttpClient 就 NoClassDefFoundError，
+                // 而 Compose 会把组合异常吞掉、进程还以 0 退出。
+                "java.net.http",
                 "java.sql",
                 "java.xml",
                 "jdk.unsupported",
