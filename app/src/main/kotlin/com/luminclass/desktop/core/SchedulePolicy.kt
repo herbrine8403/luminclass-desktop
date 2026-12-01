@@ -1,0 +1,50 @@
+package com.luminclass.desktop.core
+
+import com.luminclass.desktop.config.Period
+
+/**
+ * 主循环每 2 秒问一次「现在该开录、该收、该换节，还是继续」。
+ *
+ * 为什么单独抽出来：这段判断以前直接写在 [Engine.tick] 里，只能靠真机 + 麦克风
+ * 才能触发。0.2.3 的「点立即开录，三秒后自己停」就是这里漏了「手动开录」这一态——
+ * 课表上没有课，下一轮 tick 立刻把会话收掉。抽成纯函数后 `--schedule-test`
+ * 能在没有声卡、没有桌面的 CI 里把所有分支跑一遍。
+ */
+internal object SchedulePolicy {
+
+    sealed interface Action {
+        data object Keep : Action
+        data class Start(val index: Int, val subject: String) : Action
+        data class Finish(val reason: String) : Action
+        data class Switch(val index: Int, val subject: String) : Action
+    }
+
+    /**
+     * @param active 当前是否有会话在跑
+     * @param manual 这个会话是不是「立即开录」开的（老师自己点的，课表管不着）
+     * @param period 课表/ClassIsland 此刻认定的课，课表外为 null
+     * @param currentIndex 正在录的节次
+     * @param sttReady 识别器是否就绪（没就绪就别开，否则会录出一堆没有文字的音频）
+     */
+    fun decide(
+        active: Boolean,
+        manual: Boolean,
+        period: Period?,
+        currentIndex: Int,
+        sttReady: Boolean
+    ): Action = when {
+        // 课表上有课，但还没开录 → 自动开
+        !active && period != null && sttReady ->
+            Action.Start(period.index, period.subject)
+
+        // 课表上这节课没了：自动开的收掉，手动开的不动
+        active && !manual && period == null ->
+            Action.Finish("课表上这节课已结束")
+
+        // 换节次：手动开的课也会让位给新课，否则录音会一直挂在「临时课堂」上
+        active && period != null && period.index != currentIndex ->
+            Action.Switch(period.index, period.subject)
+
+        else -> Action.Keep
+    }
+}

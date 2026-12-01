@@ -19,6 +19,7 @@ import com.luminclass.desktop.core.Engine
 import com.luminclass.desktop.core.Paths
 import com.luminclass.desktop.core.PipelineTest
 import com.luminclass.desktop.core.SessionTest
+import com.luminclass.desktop.core.ScheduleTest
 import com.luminclass.desktop.core.SelfCheck
 import com.luminclass.desktop.model.ModelManager
 import com.luminclass.desktop.stt.LocalStt
@@ -88,6 +89,8 @@ fun main(args: Array<String>) {
             val modelDir = args.getOrNull(2)?.let(::File) ?: ModelManager.modelDir()
             exitProcess(SessionTest.run(wav, modelDir))
         }
+
+        args.contains("--schedule-test") -> exitProcess(ScheduleTest.run())
 
         args.firstOrNull() == "--ensure-model" -> {
             val cfg = AppConfig.load()

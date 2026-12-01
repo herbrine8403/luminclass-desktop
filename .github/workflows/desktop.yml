@@ -194,6 +194,21 @@ jobs:
             throw "安装版 self-check 未通过"
           }
 
+      # 「立即开录」的判定是纯函数，但没有声卡的 runner 走不到自动开录那条分支，
+      # 于是 0.2.3 那个「点开录三秒自己停」的 bug 一路绿灯。这里单独断言。
+      - name: Smoke test (schedule policy)
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--schedule-test' -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw 'schedule-test 超时' }
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\schedule.log'
+          if (Test-Path $log) { Write-Host '--- schedule.log ---'; Get-Content $log }
+          if ($p.ExitCode -ne 0) { throw "schedule-test 失败（退出码 $($p.ExitCode)）" }
+          if (-not (Test-Path $log) -or -not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) {
+            throw 'schedule-test 未通过'
+          }
+
       # 上面那些都是带参数的无头模式——`--self-check` 能过，不代表双击能出界面。
       # 0.2.1 就栽在这：命令行全绿，用户双击却什么都没有，因为 javaw 把异常吞了。
       # 这一步真的双击（不带参数），等 boot.log 出现 GUI=ready 才算数。

@@ -51,6 +51,15 @@ class Engine(@Volatile var config: AppConfig) {
     private var stt: LocalStt? = null
     private var session: RecordingSession? = null
     private var currentPeriodIndex: Int = -1
+
+    /**
+     * 这节课是「立即开录」开的，不是课表开的。
+     *
+     * 必须记着这件事：主循环每 2 秒 tick 一次，只要课表上当前没有课就把会话收掉。
+     * 临时调课、放学后试麦都是课表外的场景，不区分的话点完开录两秒后就被自动结束，
+     * 表现成「闪一下就停了」。
+     */
+    private var manualSession = false
     private val bridge = BridgeClient(config.bridgePort)
     private val postPool = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "luminclass-post").apply { isDaemon = true }
@@ -78,6 +87,7 @@ class Engine(@Volatile var config: AppConfig) {
         if (!running.compareAndSet(true, false)) return
         runCatching { session?.finish() }
         session = null
+        manualSession = false
         runCatching { scheduler?.join(3000) }
         runCatching { stt?.close() }
         stt = null
@@ -110,15 +120,20 @@ class Engine(@Volatile var config: AppConfig) {
         }
 
         val period = resolvePeriod(now)
-        val active = session != null
-
-        if (!active && period != null && stt != null) {
-            startLesson(period.index, period.subject)
-        } else if (active && period == null) {
-            finishLesson()
-        } else if (active && period != null && period.index != currentPeriodIndex) {
-            finishLesson()
-            startLesson(period.index, period.subject)
+        when (val action = SchedulePolicy.decide(
+            active = session != null,
+            manual = manualSession,
+            period = period,
+            currentIndex = currentPeriodIndex,
+            sttReady = stt != null
+        )) {
+            is SchedulePolicy.Action.Start -> startLesson(action.index, action.subject)
+            is SchedulePolicy.Action.Finish -> finishLesson(action.reason)
+            is SchedulePolicy.Action.Switch -> {
+                finishLesson("课表进入下一节（第 ${action.index} 节 ${action.subject}）")
+                startLesson(action.index, action.subject)
+            }
+            SchedulePolicy.Action.Keep -> Unit
         }
 
         // 课后处理：摘要 + 上传
@@ -244,13 +259,14 @@ class Engine(@Volatile var config: AppConfig) {
         Paths.log("engine", "开始录制 $index $subject")
     }
 
-    private fun finishLesson() {
+    private fun finishLesson(reason: String = "手动结束") {
         val s = session ?: return
         session = null
         currentPeriodIndex = -1
+        manualSession = false
         val rec = runCatching { s.finish() }.getOrElse { s.record }
         update { it.copy(phase = "待机", recording = false, currentLesson = null, today = mergeToday(rec)) }
-        Paths.log("engine", "结束录制 ${rec.id}")
+        Paths.log("engine", "结束录制 ${rec.id}（$reason；${rec.speechMs / 1000}s 语音，${rec.segments.size} 句）")
         postPool.submit { summarizeThenUpload(rec) }
     }
 
@@ -332,8 +348,18 @@ class Engine(@Volatile var config: AppConfig) {
     /** 手动立即开始/结束（现场调试用，正常流程靠课表驱动）。 */
     fun startNow() {
         if (session != null) return
-        val index = (LessonClock.current(config)?.index ?: (currentPeriodIndex + 1)).coerceAtLeast(1)
-        startLesson(index, LessonClock.current(config)?.subject ?: "临时课堂")
+        if (stt == null) {
+            update { it.copy(message = "识别器还没就绪，等模型加载完再开录") }
+            return
+        }
+        val current = LessonClock.current(config)
+        // 课表外的「临时课堂」也要有唯一编号，否则同一天开两次会撞 id，
+        // 后一次直接把前一次的记录覆盖掉。
+        val index = current?.index
+            ?: (((state.today.maxOfOrNull { it.index } ?: 0) + 1).coerceAtLeast(1))
+        manualSession = current == null
+        startLesson(index, current?.subject ?: "临时课堂")
+        if (session == null) manualSession = false
     }
 
     fun stopNow() {
