@@ -16,8 +16,8 @@
 1 ICON "luminclass.ico"
 
 1 VERSIONINFO
-FILEVERSION     0,2,9,0
-PRODUCTVERSION  0,2,9,0
+FILEVERSION     0,2,10,0
+PRODUCTVERSION  0,2,10,0
 FILEOS          0x40004L
 FILETYPE        0x1L
 {
@@ -27,11 +27,11 @@ FILETYPE        0x1L
         {
             VALUE "CompanyName",      "LuminClass"
             VALUE "FileDescription",  "LuminClass Desktop"
-            VALUE "FileVersion",      "0.2.9"
+            VALUE "FileVersion",      "0.2.10"
             VALUE "InternalName",     "LuminClass"
             VALUE "OriginalFilename", "LuminClass.exe"
             VALUE "ProductName",      "LuminClass"
-            VALUE "ProductVersion",   "0.2.9"
+            VALUE "ProductVersion",   "0.2.10"
         }
     }
     BLOCK "VarFileInfo"

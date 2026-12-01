@@ -14,7 +14,7 @@
 ; 产物：dist\LuminClass-<版本>-setup.exe
 
 #define AppName        "LuminClass"
-#define AppVersion     "0.2.9"
+#define AppVersion     "0.2.10"
 #define AppPublisher   "LuminClass"
 #define AppExe         "LuminClass.exe"
 #define SourceDir      "..\app\build\compose\binaries\main\app\LuminClass"

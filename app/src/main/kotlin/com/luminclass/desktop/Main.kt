@@ -18,6 +18,7 @@ import com.luminclass.desktop.config.AppConfig
 import com.luminclass.desktop.core.BuildInfo
 import com.luminclass.desktop.core.Diagnostics
 import com.luminclass.desktop.core.Engine
+import com.luminclass.desktop.core.ExportTest
 import com.luminclass.desktop.core.Paths
 import com.luminclass.desktop.core.PipelineTest
 import com.luminclass.desktop.core.SessionTest
@@ -101,6 +102,8 @@ fun main(args: Array<String>) {
         }
 
         args.contains("--schedule-test") -> exitProcess(ScheduleTest.run())
+
+        args.contains("--export-test") -> exitProcess(ExportTest.run())
 
         // 界面进不去时的兜底：命令行跑一次，报告落在数据目录里
         args.contains("--diag") -> {

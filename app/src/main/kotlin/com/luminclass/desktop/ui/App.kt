@@ -97,7 +97,7 @@ fun LuminClassApp(engine: Engine) {
                 Box(modifier = Modifier.fillMaxSize()) {
                     when (page) {
                         0 -> TodayPage(engine, state)
-                        1 -> ReportPage(state)
+                        1 -> ReportPage(engine, state)
                         2 -> AskPage(engine, state)
                         else -> SettingsPage(engine, state)
                     }

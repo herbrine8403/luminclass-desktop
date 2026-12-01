@@ -210,6 +210,21 @@ jobs:
             throw 'schedule-test 未通过'
           }
 
+      # 导出是「交给老师的最终产物」，坏掉时不会报错——只会生成一个打不开的 HTML。
+      # 这里真的生成一遍再读回来，断言截图落在正确位置、特殊字符已转义。
+      - name: Smoke test (classroom export)
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--export-test' -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw 'export-test 超时' }
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\export.log'
+          if (Test-Path $log) { Write-Host '--- export.log ---'; Get-Content $log }
+          if ($p.ExitCode -ne 0) { throw "export-test 失败（退出码 $($p.ExitCode)）" }
+          if (-not (Test-Path $log) -or -not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) {
+            throw 'export-test 未通过'
+          }
+
       # 上面那些都是带参数的无头模式——`--self-check` 能过，不代表双击能出界面。
       # 0.2.1 就栽在这：命令行全绿，用户双击却什么都没有，因为 javaw 把异常吞了。
       # 这一步真的双击（不带参数），等 boot.log 出现 GUI=ready 才算数。

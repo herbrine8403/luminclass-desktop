@@ -48,6 +48,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.rememberDialogState
 import com.luminclass.desktop.ai.AgnesClient
 import com.luminclass.desktop.config.AppConfig
+import com.luminclass.desktop.core.BuildInfo
+import com.luminclass.desktop.core.ClassroomExport
 import com.luminclass.desktop.core.Diagnostics
 import com.luminclass.desktop.core.Engine
 import com.luminclass.desktop.model.ModelManager
@@ -116,7 +118,7 @@ fun TodayPage(engine: Engine, state: Engine.State) {
     }
 
     state.today.firstOrNull { it.id == detailId }?.let { lesson ->
-        TranscriptDialog(lesson, onClose = { detailId = null })
+        TranscriptDialog(lesson, engine.config, onClose = { detailId = null })
     }
 }
 
@@ -128,8 +130,10 @@ fun TodayPage(engine: Engine, state: Engine.State) {
  * 却没有任何地方能读到那句话——这是个功能缺口，不是显示问题。
  */
 @Composable
-private fun TranscriptDialog(lesson: LessonRecord, onClose: () -> Unit) {
+private fun TranscriptDialog(lesson: LessonRecord, config: AppConfig, onClose: () -> Unit) {
     val clipboard = LocalClipboardManager.current
+    var exporting by remember { mutableStateOf(false) }
+    var exportMsg by remember { mutableStateOf<String?>(null) }
     Dialog(
         onCloseRequest = onClose,
         title = "${lesson.index.toString().padStart(2, '0')} ${lesson.subject} · 转写全文",
@@ -180,12 +184,35 @@ private fun TranscriptDialog(lesson: LessonRecord, onClose: () -> Unit) {
                     }
                 }
 
+                exportMsg?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                }
+
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { clipboard.setText(AnnotatedString(lesson.text)) },
                         enabled = lesson.segments.isNotEmpty()
                     ) { Text("复制全文") }
+                    // 导出要读几十张截图并写文件，放后台；导出完直接在资源管理器里选中，
+                    // 不需要用户再去找路径——文档目录对很多人来说是个陌生的地方。
+                    OutlinedButton(
+                        enabled = lesson.segments.isNotEmpty() && !exporting,
+                        onClick = {
+                            exporting = true
+                            exportMsg = "正在导出…"
+                            Thread {
+                                runCatching { ClassroomExport.exportLesson(lesson, config) }
+                                    .onSuccess { f ->
+                                        Diagnostics.reveal(f)
+                                        exportMsg = "已导出：${f.parentFile.absolutePath}"
+                                    }
+                                    .onFailure { exportMsg = "导出失败：${it.message}" }
+                                exporting = false
+                            }.apply { isDaemon = true }.start()
+                        }
+                    ) { Text(if (exporting) "导出中…" else "导出文档") }
                     OutlinedButton(onClick = {
                         Thread { runCatching { Diagnostics.openFolder() } }.apply { isDaemon = true }.start()
                     }) { Text("打开数据目录") }
@@ -447,12 +474,48 @@ private fun StatusPill(state: LessonState) {
 }
 
 @Composable
-fun ReportPage(state: Engine.State) {
+fun ReportPage(engine: Engine, state: Engine.State) {
     var detailId by remember { mutableStateOf<String?>(null) }
+    var exporting by remember { mutableStateOf(false) }
+    var exportMsg by remember { mutableStateOf<String?>(null) }
+
     Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
-        Header("报告", "每节课一张卡片：摘要、截图数量与转写句数")
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("报告", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "每节课的摘要与板书截图，可以导出成文档带走、打印或投屏",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            OutlinedButton(
+                enabled = state.today.isNotEmpty() && !exporting,
+                onClick = {
+                    exporting = true
+                    exportMsg = "正在导出…"
+                    val lessons = state.today.toList()
+                    Thread {
+                        runCatching {
+                            ClassroomExport.exportDay(LocalDate.now().toString(), lessons, engine.config)
+                        }.onSuccess { f ->
+                            Diagnostics.reveal(f)
+                            exportMsg = "已导出 ${lessons.size} 节课 → ${f.parentFile.absolutePath}"
+                        }.onFailure { exportMsg = "导出失败：${it.message}" }
+                        exporting = false
+                    }.apply { isDaemon = true }.start()
+                }
+            ) { Text(if (exporting) "导出中…" else "导出今天") }
+        }
+        exportMsg?.let {
+            Spacer(Modifier.height(10.dp))
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+        }
+        Spacer(Modifier.height(16.dp))
+
         if (state.today.isEmpty()) {
-            EmptyHint("今天还没有可汇总的课。")
+            EmptyHint("今天还没有可汇总的课。上完一节再来，这里会按时间顺序列出摘要与板书截图。")
             return@Column
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -480,8 +543,10 @@ fun ReportPage(state: Engine.State) {
                         )
                         if (lesson.shots.isNotEmpty()) {
                             Spacer(Modifier.height(8.dp))
+                            val sorted = lesson.shots.sortedBy { it.atMs }
                             Text(
-                                "截图：${lesson.shots.joinToString("、") { it.file }}",
+                                "板书截图 ${sorted.size} 张（${sorted.first().atMs.mmss()} – ${sorted.last().atMs.mmss()}）" +
+                                    " · 点开看全文，导出后图文对照",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.outline,
                                 maxLines = 2
@@ -494,7 +559,7 @@ fun ReportPage(state: Engine.State) {
     }
 
     state.today.firstOrNull { it.id == detailId }?.let { lesson ->
-        TranscriptDialog(lesson, onClose = { detailId = null })
+        TranscriptDialog(lesson, engine.config, onClose = { detailId = null })
     }
 }
 
@@ -642,7 +707,7 @@ fun SettingsPage(engine: Engine, state: Engine.State) {
                 Text("已保存", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }
             Spacer(Modifier.weight(1f))
-            Text("LuminClass 0.2.0 · M1", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+            Text("LuminClass v${BuildInfo.VERSION}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
         }
     }
 }
