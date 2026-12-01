@@ -132,6 +132,29 @@ jobs:
             throw "安装版 self-check 未通过"
           }
 
+      # 安装路径是 ASCII 了，但数据目录仍在 %LOCALAPPDATA%，而真实用户的
+      # 用户名是中文。模型的 native 库要解压到 TEMP 再 LoadLibrary，
+      # 这条路必须单独验一遍，否则装好了也白装。
+      - name: Smoke test (Chinese LOCALAPPDATA)
+        shell: pwsh
+        run: |
+          $cn = Join-Path $env:LOCALAPPDATA '教室用户数据'
+          if (Test-Path $cn) { Remove-Item $cn -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $cn | Out-Null
+          $env:LOCALAPPDATA = $cn
+          Write-Host "LOCALAPPDATA = $cn"
+
+          $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--self-check' -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "中文 LOCALAPPDATA 下启动超时" }
+
+          $log = Join-Path $cn 'LuminClassData\selfcheck.log'
+          if (Test-Path $log) { Get-Content $log } else { Write-Host "未生成 $log" }
+          Write-Host "exit = $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "中文 LOCALAPPDATA 下 self-check 失败（退出码 $($p.ExitCode)）" }
+          if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "中文 LOCALAPPDATA 下未通过" }
+          Write-Host '中文数据目录可用'
+
       - name: Restore ASR model cache
         uses: actions/cache@v4
         with:
