@@ -144,7 +144,7 @@ jobs:
                 if ($logs.ContainsKey($k)) {
                   $txt = $logs[$k]
                   if ($txt.Length -gt 12000) { $txt = $txt.Substring(0, 12000) }
-                  $body += "$k: $txt ||| "
+                  $body += "${k}: $txt ||| "
                 }
               }
               $body = $body -replace "`r?`n", ' >> '

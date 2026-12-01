@@ -332,7 +332,7 @@ jobs:
                 if ($logs.ContainsKey($k)) {
                   $txt = $logs[$k]
                   if ($txt.Length -gt 9000) { $txt = $txt.Substring(0, 9000) }
-                  $body += "$k: $txt ||| "
+                  $body += "${k}: $txt ||| "
                 }
               }
               $body = $body -replace "`r?`n", ' >> '
