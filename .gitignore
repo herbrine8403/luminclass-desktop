@@ -29,3 +29,5 @@ secrets/
 
 # CI 下载的语音模型（体积大，按需获取）
 .models/
+# CI 用 MSVC 现场编译，不入库
+launcher/LuminClass.exe

@@ -62,3 +62,43 @@ compose.desktop {
         }
     }
 }
+
+/*
+ * 用自建启动器替换 jpackage 生成的壳。
+ *
+ * 原因见 launcher/launcher.c 顶部注释：jpackage 的本地启动器在中文路径下
+ * 直接起不来（Failed to launch JVM，退出码 2），而 per-user 安装默认落在
+ * %LOCALAPPDATA%，国内用户名基本是中文，等于默认打不开。
+ *
+ * 另外 jpackage 会从 runtime 里剥掉 java.exe / javaw.exe，所以还要从构建用的
+ * JDK 补一份 javaw.exe，否则新启动器没东西可调用。
+ */
+val appImageRoot = layout.buildDirectory.dir("compose/binaries/main/app/LuminClass")
+
+tasks.matching { it.name.startsWith("createDistributable") }.configureEach {
+    doLast {
+        val dir = appImageRoot.get().asFile
+        if (!dir.isDirectory) {
+            logger.warn("[launcher] 未找到 app-image 目录，跳过替换：${dir.absolutePath}")
+            return@doLast
+        }
+
+        val custom = rootProject.layout.projectDirectory.file("launcher/LuminClass.exe").asFile
+        if (custom.isFile) {
+            custom.copyTo(File(dir, "LuminClass.exe"), overwrite = true)
+            logger.lifecycle("[launcher] 已替换为自建启动器（${custom.length()} 字节）")
+        } else {
+            logger.warn("[launcher] 警告：launcher/LuminClass.exe 不存在，保留 jpackage 默认启动器；" +
+                "它在中文路径下会报 Failed to launch JVM")
+        }
+
+        val javaw = File(System.getProperty("java.home"), "bin/javaw.exe")
+        val target = File(dir, "runtime/bin/javaw.exe")
+        if (javaw.isFile && target.parentFile.isDirectory) {
+            javaw.copyTo(target, overwrite = true)
+            logger.lifecycle("[launcher] 已补齐 runtime/bin/javaw.exe")
+        } else {
+            logger.warn("[launcher] 警告：无法补齐 javaw.exe（源 ${javaw.absolutePath}）")
+        }
+    }
+}
