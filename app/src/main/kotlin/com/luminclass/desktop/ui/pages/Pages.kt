@@ -42,6 +42,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.luminclass.desktop.ai.AgnesClient
 import com.luminclass.desktop.config.AppConfig
+import com.luminclass.desktop.core.Diagnostics
 import com.luminclass.desktop.core.Engine
 import com.luminclass.desktop.model.ModelManager
 import com.luminclass.desktop.session.LessonRecord
@@ -162,6 +163,7 @@ private fun EmptyHint(text: String) {
 
 @Composable
 private fun LiveCard(engine: Engine, state: Engine.State) {
+    var diagPath by remember { mutableStateOf<String?>(null) }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp)) {
             Text(
@@ -200,6 +202,27 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
                     OutlinedButton(onClick = { engine.stopNow() }) { Text("结束本节") }
                 }
                 OutlinedButton(onClick = { engine.refresh() }) { Text("刷新") }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    Thread { runCatching { Diagnostics.openFolder() } }.apply { isDaemon = true }.start()
+                }) { Text("打开数据目录") }
+                OutlinedButton(onClick = {
+                    // 导出要读几个日志文件，别卡住 UI 线程
+                    Thread {
+                        runCatching { Diagnostics.export(engine) }
+                            .onSuccess { f ->
+                                Diagnostics.reveal(f)
+                                diagPath = f.absolutePath
+                            }
+                            .onFailure { diagPath = "导出失败：${it.message}" }
+                    }.apply { isDaemon = true }.start()
+                }) { Text("导出诊断") }
+            }
+            diagPath?.let {
+                Spacer(Modifier.height(6.dp))
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
             }
         }
     }

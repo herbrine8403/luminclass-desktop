@@ -62,6 +62,9 @@ class Engine(@Volatile var config: AppConfig) {
      * 表现成「闪一下就停了」。
      */
     private var manualSession = false
+
+    /** 心跳日志节流，避免每 2 秒刷一行把日志撑爆。 */
+    private var lastTickLog = 0L
     private val bridge = BridgeClient(config.bridgePort)
     private val postPool = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "luminclass-post").apply { isDaemon = true }
@@ -73,6 +76,20 @@ class Engine(@Volatile var config: AppConfig) {
 
     /** 用一个固定班级 + 已存在的记录做端到端验证（CI 用）。 */
     fun snapshot(): State = state
+
+    /** 诊断报告用：把那些只在 Engine 内部可见的状态摊平。 */
+    fun runtimeSummary(): String = buildString {
+        val st = state
+        appendLine("phase=${st.phase} recording=${st.recording} modelReady=${st.modelReady}")
+        appendLine("sttReady=${stt != null} session=${session != null} manualSession=$manualSession")
+        appendLine("currentPeriodIndex=$currentPeriodIndex")
+        appendLine("mic=${st.micName.ifBlank { "-" }} lastError=${session?.lastError ?: "-"}")
+        appendLine("speechMs=${session?.record?.speechMs ?: 0} segments=${session?.record?.segments?.size ?: 0} " +
+            "dropped=${session?.droppedFrames ?: 0}")
+        appendLine("bridgeOnline=${st.bridgeOnline} phase=${st.bridgePhase} " +
+            "subject=${bridgeSubject ?: "-"} index=$bridgeIndex")
+        appendLine("message=${st.message ?: "-"}")
+    }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -88,6 +105,10 @@ class Engine(@Volatile var config: AppConfig) {
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
+        // 谁调的 stop 必须留痕。窗口 dispose、退出、被外部杀掉都会走到这里，
+        // 而现场表现都是「录着录着停了」，没有调用栈就只能猜。
+        Paths.log("engine", "stop() 被调用，线程=${Thread.currentThread().name}；调用栈前 8 层：\n" +
+            Throwable().stackTrace.take(8).joinToString("\n") { "    at $it" })
         runCatching { session?.finish() }
         session = null
         manualSession = false
@@ -123,20 +144,39 @@ class Engine(@Volatile var config: AppConfig) {
         }
 
         val period = resolvePeriod(now)
-        when (val action = SchedulePolicy.decide(
+        val action = SchedulePolicy.decide(
             active = session != null,
             manual = manualSession,
             period = period,
             currentIndex = currentPeriodIndex,
             sttReady = stt != null
-        )) {
+        )
+        when (action) {
             is SchedulePolicy.Action.Start -> startLesson(action.index, action.subject)
             is SchedulePolicy.Action.Finish -> finishLesson(action.reason, notify = true)
             is SchedulePolicy.Action.Switch -> {
                 finishLesson("课表进入下一节（第 ${action.index} 节 ${action.subject}）")
                 startLesson(action.index, action.subject)
             }
-            SchedulePolicy.Action.Keep -> Unit
+            SchedulePolicy.Action.Keep -> {
+                // 每 30 秒留一行心跳。现场「录着录着停了」时，这行能证明
+                // tick 还在跑、会话还在、麦克风名字是什么，而不是只能靠猜。
+                if (System.currentTimeMillis() - lastTickLog > 30_000) {
+                    lastTickLog = System.currentTimeMillis()
+                    Paths.log(
+                        "tick",
+                        "recording=${session != null} manual=$manualSession period=${period?.let { "${it.index}/${it.subject}" } ?: "-"} " +
+                            "speech=${(session?.record?.speechMs ?: 0) / 1000}s mic=${session?.micName ?: "-"}"
+                    )
+                }
+            }
+        }
+        if (action !is SchedulePolicy.Action.Keep) {
+            Paths.log(
+                "tick",
+                "决策=$action session=${session != null} manual=$manualSession " +
+                    "period=${period?.let { "${it.index}/${it.subject}" } ?: "-"} index=$currentPeriodIndex"
+            )
         }
 
         // 课后处理：摘要 + 上传
@@ -265,7 +305,7 @@ class Engine(@Volatile var config: AppConfig) {
                 today = mergeToday(record), message = null
             )
         }
-        Paths.log("engine", "开始录制 $index $subject")
+        Paths.log("engine", "开始录制 $index $subject startAt=$startAt mic=${s.micName}")
     }
 
     private fun finishLesson(reason: String = "手动结束", notify: Boolean = false) {
@@ -363,6 +403,7 @@ class Engine(@Volatile var config: AppConfig) {
 
     /** 手动立即开始/结束（现场调试用，正常流程靠课表驱动）。 */
     fun startNow() {
+        Paths.log("ui", "点击立即开录（当前 session=${session != null} manual=$manualSession stt=${stt != null}）")
         if (session != null) return
         if (stt == null) {
             update { it.copy(message = "识别器还没就绪，等模型加载完再开录") }
@@ -379,6 +420,7 @@ class Engine(@Volatile var config: AppConfig) {
     }
 
     fun stopNow() {
+        Paths.log("ui", "点击结束本节")
         finishLesson()
     }
 

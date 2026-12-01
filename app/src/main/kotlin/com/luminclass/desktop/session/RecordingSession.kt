@@ -48,6 +48,9 @@ class RecordingSession(
 
     val timeMs: Long get() = processedSamples.get() * 1000 / LocalStt.SAMPLE_RATE
 
+    /** 队列溢出丢掉的帧数，诊断用。 */
+    val droppedFrames: Long get() = dropped.get()
+
     fun start() {
         if (running) return
         running = true

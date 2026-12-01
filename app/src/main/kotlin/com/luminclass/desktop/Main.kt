@@ -16,6 +16,7 @@ import androidx.compose.ui.window.rememberWindowState
 import com.luminclass.desktop.audio.AudioCapture
 import com.luminclass.desktop.config.AppConfig
 import com.luminclass.desktop.core.BuildInfo
+import com.luminclass.desktop.core.Diagnostics
 import com.luminclass.desktop.core.Engine
 import com.luminclass.desktop.core.Paths
 import com.luminclass.desktop.core.PipelineTest
@@ -61,6 +62,13 @@ fun main(args: Array<String>) {
     installCrashHandler(interactive)
 
     Paths.ensure()
+    // 上一次的 boot.log 留一份再清空：现场重启一次就把崩溃前的现场抹了，
+    // 只剩「这次启动正常」，等于自己把证据擦了。
+    runCatching {
+        if (bootLogFile.isFile && bootLogFile.length() > 0) {
+            bootLogFile.copyTo(java.io.File(bootLogFile.parentFile, "boot.prev.log"), overwrite = true)
+        }
+    }
     runCatching { bootLogFile.writeText("") }
     bootLog("version=${BuildInfo.VERSION}")
     bootLog("start args=${args.joinToString(" ")}")
@@ -93,6 +101,14 @@ fun main(args: Array<String>) {
         }
 
         args.contains("--schedule-test") -> exitProcess(ScheduleTest.run())
+
+        // 界面进不去时的兜底：命令行跑一次，报告落在数据目录里
+        args.contains("--diag") -> {
+            val f = runCatching { Diagnostics.export(null) }
+            f.onSuccess { println("诊断报告：${it.absolutePath}") }
+            f.onFailure { println("导出失败：${it.message}") }
+            exitProcess(if (f.isSuccess) 0 else 2)
+        }
 
         args.firstOrNull() == "--ensure-model" -> {
             val cfg = AppConfig.load()

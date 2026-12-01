@@ -125,18 +125,6 @@ class AudioCapture(
      * 它们永远有声音，录出来却是系统播放的声音或者一片静音，
      * 现场表现为「录上了但一个字都识别不出来」。所以按名字排除，只认麦克风。
      */
-    private fun score(name: String, format: AudioFormat, rank: Int): Int {
-        val n = name.lowercase()
-        var score = 0
-        if (n.contains("麦克风") || n.contains("microphone") || n.contains("mic ")) score += 100
-        if (n.contains("loopback") || n.contains("立体声混音") || n.contains("stereo mix") ||
-            n.contains("what u hear") || n.contains("混音")
-        ) score -= 300
-        if (n.contains("primary")) score += 10
-        score += (5 - rank) * 4
-        if (format.sampleRate == 16_000f) score += 6
-        return score
-    }
 
     private fun toMonoFloat(buf: ByteArray, len: Int, format: AudioFormat): FloatArray {
         val channels = format.channels
@@ -164,6 +152,46 @@ class AudioCapture(
             out[i] = if (channels > 1) acc / channels else acc
         }
         return out
+    }
+
+    companion object {
+        /** 设备打分：只认麦克风，排除「立体声混音/Loopback」这类回环设备。 */
+        fun score(name: String, format: AudioFormat, rank: Int): Int {
+            val n = name.lowercase()
+            var score = 0
+            if (n.contains("麦克风") || n.contains("microphone") || n.contains("mic ")) score += 100
+            if (n.contains("loopback") || n.contains("立体声混音") || n.contains("stereo mix") ||
+                n.contains("what u hear") || n.contains("混音")
+            ) score -= 300
+            if (n.contains("primary")) score += 10
+            score += (5 - rank) * 4
+            if (format.sampleRate == 16_000f) score += 6
+            return score
+        }
+
+        /**
+         * 把所有输入设备列出来（不打开）。现场「录不到声音」时，
+         * 单看这一张表就能判断是选错了设备、还是系统压根没给麦克风。
+         */
+        fun describeDevices(): String {
+            val fmts = listOf(
+                AudioFormat(16_000f, 16, 1, true, false),
+                AudioFormat(48_000f, 16, 1, true, false),
+                AudioFormat(44_100f, 16, 1, true, false)
+            )
+            val sb = StringBuilder()
+            for (info in AudioSystem.getMixerInfo()) {
+                val mixer = runCatching { AudioSystem.getMixer(info) }.getOrNull() ?: continue
+                val best = fmts.firstOrNull { mixer.isLineSupported(DataLine.Info(TargetDataLine::class.java, it)) }
+                if (best == null) {
+                    sb.appendLine("  - ${info.name}（不支持录音）")
+                    continue
+                }
+                sb.appendLine("  - ${info.name}  @${best.sampleRate.toInt()}Hz  评分=${score(info.name, best, 0)}")
+            }
+            if (sb.isEmpty()) sb.appendLine("  （一个输入设备都没有）")
+            return sb.toString()
+        }
     }
 }
 
