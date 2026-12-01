@@ -1,9 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <!-- 面向 ClassIsland 2.1.1+（该版本起运行时为 .NET 10）。
-             若需兼容 2.0.x–2.1.0.x，把这里改成 net8.0-windows 即可。 -->
-        <TargetFramework>net10.0-windows</TargetFramework>
+        <!-- ClassIsland 2.x 换过运行时：2.0–2.1.0.x 是 .NET 8，2.1.1+ 是 .NET 10。
+             插件必须与宿主同运行时，所以两边各出一份 cipx。
+             CI 用 -p:CiTarget=net8|net10 选择；本地默认 net8。 -->
+        <TargetFramework Condition="'$(CiTarget)' == 'net8'">net8.0-windows</TargetFramework>
+        <TargetFramework Condition="'$(CiTarget)' == 'net10'">net10.0-windows</TargetFramework>
+        <TargetFramework Condition="'$(CiTarget)' == ''">net8.0-windows</TargetFramework>
+
         <Nullable>enable</Nullable>
         <ImplicitUsings>enable</ImplicitUsings>
         <UseWPF>true</UseWPF>
@@ -11,11 +15,19 @@
         <EnableDynamicLoading>true</EnableDynamicLoading>
         <AssemblyName>LuminClass.Bridge</AssemblyName>
         <RootNamespace>LuminClass.Bridge</RootNamespace>
-        <Version>0.1.0</Version>
+        <Version>0.2.0</Version>
     </PropertyGroup>
 
-    <ItemGroup>
-        <PackageReference Include="ClassIsland.PluginSdk" Version="*">
+    <!-- 版本与目标框架绑定：2.1.0.1 是 2.1.0.x 线最后一个 .NET 8 版本，
+         2.1.2.0 是当前测试通道最新版本（.NET 10）。 -->
+    <ItemGroup Condition="'$(TargetFramework)' == 'net8.0-windows'">
+        <PackageReference Include="ClassIsland.PluginSdk" Version="2.1.0.1">
+            <ExcludeAssets>runtime; native</ExcludeAssets>
+        </PackageReference>
+    </ItemGroup>
+
+    <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+        <PackageReference Include="ClassIsland.PluginSdk" Version="2.1.2.0">
             <ExcludeAssets>runtime; native</ExcludeAssets>
         </PackageReference>
     </ItemGroup>

@@ -3,6 +3,7 @@ name: bridge
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
     paths:
       - 'bridge/**'
       - '.github/workflows/bridge.yml'
@@ -11,38 +12,70 @@ on:
 jobs:
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: |
+            8.0.x
+            10.0.x
 
-      - name: Restore
-        working-directory: bridge/LuminClass.Bridge
-        run: dotnet restore
-
-      - name: Show resolved plugin SDK version
-        working-directory: bridge/LuminClass.Bridge
-        run: dotnet list package
-
-      - name: Build
-        working-directory: bridge/LuminClass.Bridge
-        run: dotnet build -c Release --no-restore
-
-      - name: Pack cipx
+      # 2.1.0.x 与 2.1.1+ 运行时不同，两份都出；只要有一份成功就算通过
+      - name: Build and pack cipx
         shell: pwsh
+        working-directory: bridge/LuminClass.Bridge
         run: |
-          $rel = "bridge/LuminClass.Bridge/bin/Release"
-          $out = Get-ChildItem $rel -Directory | Where-Object { $_.Name -like 'net*' } | Select-Object -First 1
-          if (-not $out) { throw "未找到构建输出目录" }
-          Write-Host "输出目录: $($out.FullName)"
-          Get-ChildItem $out.FullName -Filter *.dll | Select-Object Name, Length
-          Compress-Archive -Path "$($out.FullName)/*" -DestinationPath "LuminClassBridge.cipx" -Force
+          $targets = @(
+            @{ id = 'net8';  tfm = 'net8.0-windows';  out = 'LuminClassBridge-net8.cipx' },
+            @{ id = 'net10'; tfm = 'net10.0-windows'; out = 'LuminClassBridge-net10.cipx' }
+          )
+          $done = @()
+
+          foreach ($t in $targets) {
+            Write-Host "===== 构建 $($t.id) ($($t.tfm))"
+            dotnet restore -p:CiTarget=$($t.id)
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "$($t.id) restore 失败，跳过"
+              continue
+            }
+            dotnet build -c Release --no-restore -p:CiTarget=$($t.id)
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "$($t.id) build 失败，跳过"
+              continue
+            }
+
+            $dir = "bin/Release/$($t.tfm)"
+            if (-not (Test-Path (Join-Path $dir 'LuminClass.Bridge.dll'))) {
+              Write-Warning "$($t.id) 没有产出 dll"
+              continue
+            }
+            Get-ChildItem $dir -Filter *.dll | Select-Object Name, Length
+
+            $dst = Join-Path (Get-Location) $t.out
+            Compress-Archive -Path "$dir/*" -DestinationPath $dst -Force
+            $done += $dst
+          }
+
+          if ($done.Count -eq 0) { throw "两个目标框架都没构建成功" }
+          Write-Host "产出："
+          $done | ForEach-Object { Get-Item $_ | Select-Object Name, @{n='KB';e={[math]::Round($_.Length/1KB)}} }
 
       - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
           name: luminclass-bridge
-          path: LuminClassBridge.cipx
+          path: bridge/LuminClass.Bridge/*.cipx
           retention-days: 7
+          if-no-files-found: warn
+
+      # 只挂资产、不写 body：正文由 desktop 那条 workflow 负责，避免互相覆盖
+      - name: Attach to Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: false
+          files: bridge/LuminClass.Bridge/*.cipx

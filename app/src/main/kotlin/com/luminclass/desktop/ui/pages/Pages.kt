@@ -10,17 +10,21 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -28,62 +32,182 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.luminclass.desktop.ai.AgnesClient
+import com.luminclass.desktop.config.AppConfig
+import com.luminclass.desktop.core.Engine
+import com.luminclass.desktop.model.ModelManager
+import com.luminclass.desktop.session.LessonRecord
+import com.luminclass.desktop.session.LessonState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import kotlin.system.exitProcess
 
-private data class Lesson(
-    val index: String,
-    val time: String,
-    val subject: String,
-    val state: String
-)
-
-private val sampleLessons = listOf(
-    Lesson("01", "08:00 – 08:40", "语文", "已总结"),
-    Lesson("02", "08:50 – 09:30", "数学", "已总结"),
-    Lesson("03", "09:50 – 10:30", "英语", "已总结"),
-    Lesson("04", "10:40 – 11:20", "物理", "已总结"),
-    Lesson("05", "11:30 – 12:10", "历史", "总结中"),
-    Lesson("06", "14:00 – 14:40", "地理", "未开始"),
-    Lesson("07", "14:50 – 15:30", "生物", "未开始"),
-    Lesson("08", "15:40 – 16:20", "体育", "未开始")
-)
+private val dateFormatter = DateTimeFormatter.ofPattern("yyyy年M月d日")
 
 @Composable
-fun TodayPage() {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 32.dp, vertical = 24.dp)
-    ) {
-        Text("今日", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(4.dp))
+fun TodayPage(engine: Engine, state: Engine.State) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
+        Header(
+            title = "今日",
+            subtitle = "${LocalDate.now().format(dateFormatter)} · ${engine.config.className}"
+        )
+
+        StatusLine(state)
+        Spacer(Modifier.height(16.dp))
+
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            StatCard(
+                value = if (state.recording) "录制中" else state.phase,
+                label = if (state.recording) state.currentLesson?.subject ?: "课堂" else "当前状态",
+                modifier = Modifier.weight(1f)
+            )
+            StatCard("${state.speechSeconds / 60} 分", "本节语音时长", Modifier.weight(1f))
+            StatCard("${state.today.count { it.summary != null }} / ${state.today.size}", "已总结 / 今日课", Modifier.weight(1f))
+            StatCard("${state.pendingUpload}", "待上传", Modifier.weight(1f))
+        }
+
+        Spacer(Modifier.height(20.dp))
+
+        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            Column(Modifier.weight(1.15f)) {
+                Text("课程时间轴", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(12.dp))
+                if (state.today.isEmpty()) {
+                    EmptyHint("今天还没有记录。上课时间到会自动开始，也可以点下面的按钮手动开录。")
+                    Spacer(Modifier.height(12.dp))
+                } else {
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(state.today) { lesson -> LessonCard(lesson) }
+                    }
+                }
+            }
+
+            Column(Modifier.weight(1f)) {
+                Text("实时", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(12.dp))
+                LiveCard(engine, state)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusLine(state: Engine.State) {
+    val scheme = MaterialTheme.colorScheme
+    val (container, content) = when {
+        !state.modelReady -> scheme.errorContainer to scheme.onErrorContainer
+        state.recording -> scheme.primaryContainer to scheme.onPrimaryContainer
+        else -> scheme.secondaryContainer to scheme.onSecondaryContainer
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            Modifier.background(container, RoundedCornerShape(50)).padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Text(state.phase, style = MaterialTheme.typography.labelMedium, color = content)
+        }
+        Spacer(Modifier.width(12.dp))
         Text(
-            "2026年11月30日 周一 · 七年级 3 班",
+            buildString {
+                append(if (state.modelReady) "本地识别就绪" else state.modelMessage.ifBlank { "准备中" })
+                if (state.bridgeOnline) append(" · ClassIsland 已连接")
+                if (state.serverConfigured) append(" · 服务端已配置")
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurfaceVariant
+        )
+    }
+    if (!state.modelReady && state.modelProgress in 0f..1f && state.modelProgress > 0f) {
+        Spacer(Modifier.height(8.dp))
+        LinearProgressIndicator(progress = { state.modelProgress }, modifier = Modifier.fillMaxWidth())
+    }
+    state.message?.let {
+        Spacer(Modifier.height(8.dp))
+        Text(it, style = MaterialTheme.typography.bodySmall, color = scheme.error)
+    }
+}
+
+@Composable
+private fun Header(title: String, subtitle: String) {
+    Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+    Spacer(Modifier.height(4.dp))
+    Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Spacer(Modifier.height(16.dp))
+}
+
+@Composable
+private fun EmptyHint(text: String) {
+    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))) {
+        Text(
+            text,
+            modifier = Modifier.padding(20.dp),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        Spacer(Modifier.height(20.dp))
+    }
+}
 
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            StatCard("5 / 8", "已完成总结", Modifier.weight(1f))
-            StatCard("4h 12m", "已采集时长", Modifier.weight(1f))
-            StatCard("0", "待上传", Modifier.weight(1f))
-        }
-
-        Spacer(Modifier.height(24.dp))
-        Text("课程时间轴", style = MaterialTheme.typography.titleMedium)
-        Spacer(Modifier.height(12.dp))
-
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(sampleLessons) { lesson ->
-                LessonCard(lesson)
+@Composable
+private fun LiveCard(engine: Engine, state: Engine.State) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp)) {
+            Text(
+                if (state.recording) "正在听" else "空闲",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                state.lastSentence.ifBlank {
+                    if (state.recording) "等待说话…（静音段不送识别器，省 CPU）" else "未开始录制"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(12.dp))
+            InfoRow("麦克风", state.micName.ifBlank { "未打开" })
+            InfoRow("语音时长", "${state.speechSeconds / 60} 分 ${state.speechSeconds % 60} 秒")
+            InfoRow("ClassIsland", if (state.bridgeOnline) "已连接" else "未连接（用固定课表）")
+            InfoRow("模型", if (state.modelReady) ModelManager.modelDir().absolutePath else state.modelMessage)
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!state.recording) {
+                    OutlinedButton(onClick = { engine.startNow() }) { Text("立即开录") }
+                } else {
+                    OutlinedButton(onClick = { engine.stopNow() }) { Text("结束本节") }
+                }
+                OutlinedButton(onClick = { engine.refresh() }) { Text("刷新") }
             }
         }
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Text(
+            label,
+            modifier = Modifier.width(96.dp),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.outline
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 
@@ -93,7 +217,7 @@ private fun StatCard(value: String, label: String, modifier: Modifier = Modifier
         modifier = modifier,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)
     ) {
-        Column(Modifier.padding(20.dp)) {
+        Column(Modifier.padding(18.dp)) {
             Text(
                 value,
                 style = MaterialTheme.typography.headlineSmall,
@@ -111,210 +235,293 @@ private fun StatCard(value: String, label: String, modifier: Modifier = Modifier
 }
 
 @Composable
-private fun LessonCard(lesson: Lesson) {
+private fun LessonCard(lesson: LessonRecord) {
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f))) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                lesson.index,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.outline,
-                modifier = Modifier.width(32.dp)
-            )
-            Column(Modifier.weight(1f)) {
-                Text(lesson.subject, style = MaterialTheme.typography.titleSmall)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    lesson.time,
+                    lesson.index.toString().padStart(2, '0'),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.width(32.dp)
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(lesson.subject, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "${lesson.startAt.hhmm()} – ${lesson.endAt?.hhmm() ?: "进行中"} · ${lesson.segments.size} 句 · ${lesson.speechMs / 60000} 分语音",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                StatusPill(lesson.state)
+            }
+            lesson.summary?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    it,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3
                 )
             }
-            StatusPill(lesson.state)
         }
     }
 }
 
+private fun String.hhmm(): String = if (length >= 16) substring(11, 16) else this
+
 @Composable
-private fun StatusPill(state: String) {
+private fun StatusPill(state: LessonState) {
     val scheme = MaterialTheme.colorScheme
-    val container: Color
-    val content: Color
-    when (state) {
-        "已总结" -> {
-            container = scheme.secondaryContainer
-            content = scheme.onSecondaryContainer
-        }
-        "总结中" -> {
-            container = scheme.primaryContainer
-            content = scheme.onPrimaryContainer
-        }
-        else -> {
-            container = scheme.surfaceVariant
-            content = scheme.onSurfaceVariant
-        }
+    val (label, container, content) = when (state) {
+        LessonState.RECORDING -> Triple("录制中", scheme.primaryContainer, scheme.onPrimaryContainer)
+        LessonState.TRANSCRIBED -> Triple("已转写", scheme.tertiaryContainer, scheme.onTertiaryContainer)
+        LessonState.SUMMARIZED -> Triple("已总结", scheme.secondaryContainer, scheme.onSecondaryContainer)
+        LessonState.SYNCED -> Triple("已同步", scheme.surfaceVariant, scheme.onSurfaceVariant)
+        LessonState.INTERRUPTED -> Triple("中断", scheme.errorContainer, scheme.onErrorContainer)
     }
-    Box(
-        modifier = Modifier
-            .background(container, RoundedCornerShape(50))
-            .padding(horizontal = 12.dp, vertical = 6.dp)
-    ) {
-        Text(state, style = MaterialTheme.typography.labelMedium, color = content)
+    Box(Modifier.background(container, RoundedCornerShape(50)).padding(horizontal = 12.dp, vertical = 6.dp)) {
+        Text(label, style = MaterialTheme.typography.labelMedium, color = content)
     }
 }
 
 @Composable
-fun ReportPage() {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)
-    ) {
-        Text("报告", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "图文报告 · 截图标注时间与课程 · 时间轴与图表",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(24.dp))
-
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(24.dp)) {
-                Text("全天报告", style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "M4 交付：每节课一张卡片，附该课截图（含拍摄时间与课程标注）、要点摘要与关键片段定位。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(Modifier.height(20.dp))
-                LinearProgressIndicator(progress = { 0.4f }, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "骨架阶段：仅占位",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.outline
-                )
+fun ReportPage(state: Engine.State) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
+        Header("报告", "每节课一张卡片：摘要、截图数量与转写句数")
+        if (state.today.isEmpty()) {
+            EmptyHint("今天还没有可汇总的课。")
+            return@Column
+        }
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            items(state.today) { lesson ->
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(20.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "${lesson.index.toString().padStart(2, '0')} ${lesson.subject}",
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                "${lesson.startAt.hhmm()} · ${lesson.shots.size} 张截图",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            lesson.summary ?: if (lesson.segments.isEmpty()) "没有识别到语音。" else "摘要未生成（未配置 AI 或仍在排队）。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (lesson.summary != null) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (lesson.shots.isNotEmpty()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "截图：${lesson.shots.joinToString("、") { it.file }}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.outline,
+                                maxLines = 2
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-fun AskPage() {
+fun AskPage(engine: Engine, state: Engine.State) {
     var question by remember { mutableStateOf("") }
+    var answer by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val configured = AgnesClient(engine.config.agnes).isConfigured()
 
-    Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)
-    ) {
-        Text("问答", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(4.dp))
-        Text(
-            "基于当天已生成的摘要提问，不重复上传原文",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(24.dp))
-
-        Card(modifier = Modifier.fillMaxWidth()) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
+        Header("问答", "基于今天已生成的摘要回答，不重复上传原文")
+        Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(24.dp)) {
                 OutlinedTextField(
                     value = question,
                     onValueChange = { question = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    placeholder = { Text("例如：今天数学课讲了哪些易错点？") }
+                    placeholder = { Text("例如：今天数学课讲了哪些易错点？") },
+                    enabled = !busy
                 )
-                Spacer(Modifier.height(16.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
+                Spacer(Modifier.height(12.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                     Button(
-                        enabled = question.isNotBlank(),
-                        onClick = { question = "" }
-                    ) {
-                        Text("发送")
-                    }
+                        enabled = question.isNotBlank() && !busy,
+                        onClick = {
+                            val q = question
+                            busy = true
+                            scope.launch {
+                                val context = state.today.mapNotNull { r ->
+                                    r.summary?.let { "${r.subject}：$it" }
+                                }.joinToString("\n") { it }
+                                answer = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        AgnesClient(engine.config.agnes).ask(q, context).text
+                                    }.getOrElse { "调用失败：${it.message}" }
+                                }
+                                busy = false
+                            }
+                        }
+                    ) { Text(if (busy) "思考中…" else "发送") }
                 }
             }
         }
         Spacer(Modifier.height(16.dp))
-        Text(
-            "M2 交付：接入 Agnes，按当天摘要回答；超预算时降级为「仅摘要」。",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.outline
-        )
+        if (answer.isNotBlank()) {
+            Card(Modifier.fillMaxWidth()) {
+                Text(answer, Modifier.padding(20.dp), style = MaterialTheme.typography.bodyMedium)
+            }
+        } else {
+            Text(
+                if (configured) "今天已用 ${AgnesClient.usedToday()} / ${engine.config.agnes.dailyLimit} 次 AI 调用。"
+                else "未配置 AI 接口，问答不可用。到「设置」里填 baseUrl 与 apiKey。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.outline
+            )
+        }
     }
 }
 
 @Composable
-fun SettingsPage() {
-    var cloudStt by remember { mutableStateOf(true) }
-    var silent by remember { mutableStateOf(true) }
-    var autoStart by remember { mutableStateOf(true) }
+fun SettingsPage(engine: Engine, state: Engine.State) {
+    var cfg by remember { mutableStateOf(engine.config) }
+    var saved by remember { mutableStateOf(false) }
 
-    Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)
-    ) {
-        Text("设置", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(24.dp))
+    fun patch(block: (AppConfig) -> AppConfig) {
+        cfg = block(cfg)
+        saved = false
+    }
 
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(vertical = 8.dp)) {
-                SettingRow(
-                    title = "上课时云端实时转写",
-                    description = "下课自动切本地批量转写，失败片段本地兜底",
-                    checked = cloudStt,
-                    onCheckedChange = { cloudStt = it }
-                )
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
-                SettingRow(
-                    title = "静默运行",
-                    description = "关闭主界面后不显示任务栏与托盘图标",
-                    checked = silent,
-                    onCheckedChange = { silent = it }
-                )
-                HorizontalDivider(modifier = Modifier.padding(horizontal = 20.dp))
-                SettingRow(
-                    title = "开机自启",
-                    description = "随系统启动并静默驻留",
-                    checked = autoStart,
-                    onCheckedChange = { autoStart = it }
-                )
+    Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
+        Header("设置", "改完记得点保存；保存后立即生效，不用重启")
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            SectionCard("班级") {
+                Field("班级名称", cfg.className) { v -> patch { it.copy(className = v) } }
+                Field("班级 ID", cfg.classId) { v -> patch { it.copy(classId = v) } }
+                Field("教师", cfg.teacher) { v -> patch { it.copy(teacher = v) } }
+            }
+            Spacer(Modifier.height(16.dp))
+
+            SectionCard("服务端") {
+                Field("地址（留空则纯本地）", cfg.serverUrl, "http://192.168.1.10:8080") { v ->
+                    patch { it.copy(serverUrl = v) }
+                }
+                Field("上传密钥", cfg.serverKey) { v -> patch { it.copy(serverKey = v) } }
+            }
+            Spacer(Modifier.height(16.dp))
+
+            SectionCard("AI（Agnes，单课摘要）") {
+                Field("baseUrl", cfg.agnes.baseUrl, "https://api.example.com/v1") { v ->
+                    patch { it.copy(agnes = it.agnes.copy(baseUrl = v)) }
+                }
+                Field("apiKey", cfg.agnes.apiKey) { v ->
+                    patch { it.copy(agnes = it.agnes.copy(apiKey = v)) }
+                }
+                Field("模型", cfg.agnes.model) { v ->
+                    patch { it.copy(agnes = it.agnes.copy(model = v)) }
+                }
+                Field("每日上限", cfg.agnes.dailyLimit.toString(), keyboard = KeyboardType.Number) { v ->
+                    v.toIntOrNull()?.let { n -> patch { it.copy(agnes = it.agnes.copy(dailyLimit = n)) } }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+
+            SectionCard("运行") {
+                SettingRow("静默运行", "关窗口不退出，后台继续录；再双击 exe 唤回", cfg.silent) { v ->
+                    patch { it.copy(silent = v) }
+                }
+                SettingRow("开机自启", "写入 HKCU\\...\\Run", cfg.autoStart) { v ->
+                    patch { it.copy(autoStart = v) }
+                }
+                SettingRow("定时截屏", "按 dHash 去重，只保留画面明显变化的帧", cfg.screenshots) { v ->
+                    patch { it.copy(screenshots = v) }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
+
+            SectionCard("模型与诊断") {
+                InfoRow("模型目录", ModelManager.modelDir().absolutePath)
+                InfoRow("模型状态", if (state.modelReady) "就绪" else state.modelMessage)
+                InfoRow("桥接", if (state.bridgeOnline) "已连接" else "未连接")
+                Spacer(Modifier.height(12.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { engine.retryModel() }) { Text("重试模型") }
+                    if (state.recording) {
+                        OutlinedButton(onClick = { engine.stopNow() }) { Text("结束本节") }
+                    } else {
+                        OutlinedButton(onClick = { engine.startNow() }) { Text("立即开录") }
+                    }
+                }
             }
         }
 
-        Spacer(Modifier.height(24.dp))
-        Text(
-            "LuminClass 0.1.0 · M0 骨架",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.outline
-        )
+        Spacer(Modifier.height(16.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = {
+                AppConfig.save(cfg)
+                engine.config = cfg
+                saved = true
+            }) { Text("保存") }
+            Spacer(Modifier.width(12.dp))
+            if (saved) {
+                Text("已保存", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+            }
+            Spacer(Modifier.weight(1f))
+            Text("LuminClass 0.2.0 · M1", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+        }
     }
 }
 
 @Composable
-private fun SettingRow(
-    title: String,
-    description: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+private fun SectionCard(title: String, content: @Composable () -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(12.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun Field(
+    label: String,
+    value: String,
+    placeholder: String = "",
+    keyboard: KeyboardType = KeyboardType.Text,
+    onChange: (String) -> Unit
 ) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        placeholder = { if (placeholder.isNotBlank()) Text(placeholder) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboard),
+        modifier = Modifier.fillMaxWidth().widthIn(max = 640.dp).padding(bottom = 12.dp)
+    )
+}
+
+@Composable
+private fun SettingRow(title: String, description: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+        Modifier.fillMaxWidth().padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(2.dp))
-            Text(
-                description,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Spacer(Modifier.width(16.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(checked = checked, onCheckedChange = onChange)
     }
 }

@@ -1,8 +1,8 @@
 id: com.luminclass.bridge
 name: LuminClass Bridge
 apiVersion: 2.1.0.0
-description: 把 ClassIsland 的课表与课堂状态以本机 HTTP 接口提供给 LuminClass 桌面端。
+description: 把 ClassIsland 的课堂状态以本机接口提供给 LuminClass 桌面端（只监听 127.0.0.1:51823）。
 entranceAssembly: "LuminClass.Bridge.dll"
 url: https://github.com/herbrine8403/luminclass-desktop
 author: LuminClass
-version: 0.1.0.0
+version: 0.2.0.0

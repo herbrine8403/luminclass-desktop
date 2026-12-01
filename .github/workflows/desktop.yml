@@ -93,6 +93,20 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "转写退出码 $($p.ExitCode)" }
           if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "转写未产出文本" }
 
+      - name: Smoke test (full pipeline)
+        shell: pwsh
+        run: |
+          $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
+          $exe = Get-ChildItem -Path app/build/compose/binaries/main/app -Filter LuminClass.exe -Recurse |
+                 Select-Object -First 1
+          if (-not $exe) { throw "未找到 LuminClass.exe" }
+          $wav = Join-Path $dir 'test_wavs\0.wav'
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--pipeline-test', $wav, $dir) -PassThru -Wait
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClass\pipeline.log'
+          if (Test-Path $log) { Get-Content $log } else { throw "未生成 pipeline.log" }
+          if ($p.ExitCode -ne 0) { throw "pipeline 退出码 $($p.ExitCode)" }
+          if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "全链路自测未通过" }
+
       - name: Package portable zip
         shell: pwsh
         run: |
@@ -135,13 +149,19 @@ jobs:
             ## LuminClass 桌面端 ${{ github.ref_name }}
 
             **下载**
-            - `LuminClass-*.exe`：Windows 安装包（per-user 安装，无需管理员权限）
-            - `LuminClass-portable.zip`：免安装便携版，解压后直接运行 `LuminClass.exe`
+            - `LuminClass-*.exe`：Windows 安装包（per-user，无需管理员权限）
+            - `LuminClass-portable.zip`：免安装便携版，解压后运行 `LuminClass.exe`
+            - `LuminClassBridge-net8.cipx` / `LuminClassBridge-net10.cipx`：ClassIsland 插件，按宿主运行时选一个
 
-            **状态**：M1 阶段里程碑，已通过 Windows 冒烟测试（无头自检 + 中文语音转写）。
-            功能尚未完整，课堂录音、截图与 AI 摘要仍在开发中。
+            **本版内容（M1）**
+            - 真实录音链路：麦克风采集 → 能量 VAD → 流式识别 → 分句落盘，断电最多丢 20 秒
+            - 静音段不送识别器；一句话结束就重置流，连开 8 小时不涨内存
+            - 首启下载语音模型（断点续传、SHA-256 可校验），也可手动放入 `models/zh14`
+            - 定时截屏 + 64 位 dHash 去重，只留画面明显变化的帧
+            - 课后单课 AI 摘要、上传服务端；断网自动排队重试
+            - 读 ClassIsland 课堂状态（插件不可用时回退固定课表）
 
-            **环境**：仅支持 Windows 10/11 x64。
+            **环境**：Windows 10/11 x64。无托盘、关窗口不退出，再双击即可唤回。
           files: |
             app/build/compose/binaries/main/exe/*.exe
             LuminClass-portable.zip

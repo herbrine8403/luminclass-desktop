@@ -5,6 +5,7 @@ plugins {
     kotlin("jvm")
     id("org.jetbrains.compose")
     id("org.jetbrains.kotlin.plugin.compose")
+    kotlin("plugin.serialization")
 }
 
 kotlin {
@@ -22,6 +23,8 @@ dependencies {
     implementation(compose.desktop.currentOs)
     implementation(compose.material3)
     implementation(compose.materialIconsExtended)
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
 
     // sherpa-onnx 未发布到可访问的 Maven 仓库（Maven Central 在本网络不可达），
     // 故将官方 release 的 jar 随仓库分发。原生库按当前构建平台二选一。
@@ -43,7 +46,7 @@ compose.desktop {
             // 交付物必须是 .exe 安装包（jpackage 的 exe 类型，Windows 上由 WiX 生成）
             targetFormats(TargetFormat.Exe)
             packageName = "LuminClass"
-            packageVersion = "0.1.0"
+            packageVersion = "0.2.0"
             description = "LuminClass Desktop"
             vendor = "LuminClass"
             copyright = "© 2026 LuminClass"
