@@ -78,7 +78,11 @@ static int fail(const wchar_t *detail, int code, BOOL interactive)
         wchar_t msg[2048];
         wsprintfW(msg,
                   L"LuminClass 启动失败。\n\n%s\n\n"
-                  L"详情已写入 %%LOCALAPPDATA%%\\LuminClassData\\launcher.log。",
+                  L"常见原因：\n"
+                  L"1. 程序放在含中文的路径下（桌面、我的文档都是）——\n"
+                  L"   请整个文件夹移到纯英文路径，例如 D:\\LuminClass\n"
+                  L"2. 安装文件残缺或被杀毒软件拦截——请重新安装\n\n"
+                  L"日志：%%LOCALAPPDATA%%\\LuminClassData\\launcher.log",
                   detail);
         MessageBoxW(NULL, msg, L"LuminClass", MB_ICONERROR | MB_OK);
     }

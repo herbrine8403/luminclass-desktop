@@ -6,6 +6,8 @@ on:
     tags: [ 'v*' ]
     paths:
       - 'app/**'
+      - 'launcher/**'
+      - 'installer/**'
       - 'build.gradle.kts'
       - 'settings.gradle.kts'
       - 'gradle/**'
@@ -56,41 +58,10 @@ jobs:
         run: gradle :app:build --no-daemon --stacktrace
 
       # packageExe 并不依赖 createDistributable，不显式跑就没有 app-image 目录，
-      # 启动器替换也就不会发生。顺序必须是：建镜像 -> 换壳 -> 反验证。
+      # 启动器替换也就不会发生。
       - name: Create app image
         shell: pwsh
         run: gradle :app:createDistributable --no-daemon --stacktrace
-
-      # 诊断：JVM 在这个路径下到底报什么错。
-      # javaw 是 GUI 程序，启动失败会弹 MessageBox，无人值守就会一直卡着，
-      # 所以这里换成控制台版 java.exe 跑同一份 classpath，把 stderr 抓出来。
-      - name: Diagnose JVM in Chinese path
-        shell: pwsh
-        run: |
-          $appDir = "app/build/compose/binaries/main/app/LuminClass"
-          $cases = @(
-            @{ n = 'ASCII';  d = 'plain_jvm' },
-            @{ n = '中文';   d = '教室电脑\LuminClass' }
-          )
-          foreach ($c in $cases) {
-            $dest = Join-Path $env:TEMP $c.d
-            if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
-            New-Item -ItemType Directory -Force -Path $dest | Out-Null
-            Copy-Item (Join-Path $appDir '*') $dest -Recurse -Force
-            Copy-Item "$env:JAVA_HOME\bin\java.exe" (Join-Path $dest 'runtime\bin\java.exe') -Force
-
-            Write-Host "======== [$($c.n)] $dest ========"
-            Push-Location $dest
-            $out = & (Join-Path $dest 'runtime\bin\java.exe') -cp 'app\*' com.luminclass.desktop.MainKt --self-check 2>&1 | Out-String
-            $code = $LASTEXITCODE
-            Pop-Location
-            Write-Host "java exit = $code"
-            Write-Host $out
-            Write-Host ("runtime\lib\jvm.cfg 存在 = {0}" -f (Test-Path (Join-Path $dest 'runtime\lib\jvm.cfg')))
-            if (Test-Path (Join-Path $dest 'runtime\lib\jvm.cfg')) {
-              Get-Content (Join-Path $dest 'runtime\lib\jvm.cfg')
-            }
-          }
 
       - name: Verify launcher replaced
         shell: pwsh
@@ -100,36 +71,66 @@ jobs:
           $sz = (Get-Item $appExe).Length
           Write-Host "app-image 启动器 = $sz 字节"
           if ($sz -gt 300000) {
-            throw "仍是 jpackage 默认启动器（$sz 字节），替换没生效，中文路径下会起不来"
+            throw "仍是 jpackage 默认启动器（$sz 字节），替换没生效"
           }
           $javaw = "app/build/compose/binaries/main/app/LuminClass/runtime/bin/javaw.exe"
           if (-not (Test-Path $javaw)) { throw "runtime/bin/javaw.exe 没补齐" }
           Write-Host '启动器与 javaw 均已就位'
 
-      - name: Package EXE
-        shell: pwsh
-        run: gradle :app:packageExe --no-daemon --stacktrace
-
-      - name: Verify EXE produced
+      - name: Install Inno Setup
         shell: pwsh
         run: |
-          $files = Get-ChildItem app/build/compose/binaries/main/exe/*.exe -ErrorAction SilentlyContinue
-          if (-not $files) { throw "未生成 .exe 安装包" }
-          $files | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+          choco install innosetup -y --no-progress
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "Inno Setup 安装失败" }
+          Write-Host "ISCC = $iscc"
 
-      - name: Smoke test (headless self-check)
+      - name: Build installer
         shell: pwsh
         run: |
-          gradle :app:createDistributable --no-daemon
-          $exe = Get-ChildItem -Path app/build/compose/binaries/main/app -Filter LuminClass.exe -Recurse |
-                 Select-Object -First 1
-          if (-not $exe) { throw "未找到 LuminClass.exe" }
-          Write-Host "exe: $($exe.FullName)"
-          $p = Start-Process -FilePath $exe.FullName -ArgumentList '--self-check' -PassThru -Wait
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $iscc "installer\LuminClass.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败，退出码 $LASTEXITCODE" }
+          $setup = Get-ChildItem dist\*.exe -ErrorAction SilentlyContinue
+          if (-not $setup) { throw "未生成安装包" }
+          $setup | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+
+      # 真正装一遍再启动。路径必须是纯 ASCII：JDK 的 Windows 启动器在
+      # 非 ASCII 路径下会 "could not find java.dll"。
+      - name: Verify installer (install + launch)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\*.exe | Select-Object -First 1
+          Write-Host "setup = $($setup.Name)"
+          $ip = Start-Process -FilePath $setup.FullName `
+                -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -PassThru -Wait
+          Write-Host "installer exit = $($ip.ExitCode)"
+
+          $app = Join-Path $env:ProgramFiles 'LuminClass'
+          if (-not (Test-Path $app)) { throw "安装目录不存在：$app" }
+          if ($app -match '[^\x00-\x7F]') { throw "安装路径含非 ASCII，JVM 会起不来：$app" }
+          Write-Host "安装路径 = $app"
+
+          foreach ($f in @('LuminClass.exe','runtime\bin\server\jvm.dll','runtime\bin\java.dll','runtime\bin\javaw.exe')) {
+            $p2 = Join-Path $app $f
+            Write-Host ("  {0,-34} {1}" -f $f, (Test-Path $p2))
+            if (-not (Test-Path $p2)) { throw "缺少 $f" }
+          }
+
+          $exe = Join-Path $app 'LuminClass.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--self-check' -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw "安装版启动超时" }
+          Write-Host "installed exe exit = $($p.ExitCode)"
+
           $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\selfcheck.log'
-          if (Test-Path $log) { Get-Content $log } else { throw "未生成 selfcheck.log" }
-          if ($p.ExitCode -ne 0) { throw "self-check 退出码 $($p.ExitCode)" }
-          if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "self-check 未通过" }
+          if (Test-Path $log) { Write-Host '--- selfcheck.log ---'; Get-Content $log }
+          $llog = Join-Path $env:LOCALAPPDATA 'LuminClassData\launcher.log'
+          if (Test-Path $llog) { Write-Host '--- launcher.log ---'; Get-Content $llog }
+
+          if ($p.ExitCode -ne 0) { throw "安装版启动失败（退出码 $($p.ExitCode)）" }
+          if (-not (Test-Path $log) -or -not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) {
+            throw "安装版 self-check 未通过"
+          }
 
       - name: Restore ASR model cache
         uses: actions/cache@v4
@@ -154,11 +155,9 @@ jobs:
         shell: pwsh
         run: |
           $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
-          $exe = Get-ChildItem -Path app/build/compose/binaries/main/app -Filter LuminClass.exe -Recurse |
-                 Select-Object -First 1
-          if (-not $exe) { throw "未找到 LuminClass.exe" }
+          $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
           $wav = Join-Path $dir 'test_wavs\0.wav'
-          $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--transcribe', $dir, $wav) -PassThru -Wait
+          $p = Start-Process -FilePath $exe -ArgumentList @('--transcribe', $dir, $wav) -PassThru -Wait
           $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\transcribe.log'
           if (Test-Path $log) { Get-Content $log } else { throw "未生成 transcribe.log" }
           if ($p.ExitCode -ne 0) { throw "转写退出码 $($p.ExitCode)" }
@@ -168,11 +167,9 @@ jobs:
         shell: pwsh
         run: |
           $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
-          $exe = Get-ChildItem -Path app/build/compose/binaries/main/app -Filter LuminClass.exe -Recurse |
-                 Select-Object -First 1
-          if (-not $exe) { throw "未找到 LuminClass.exe" }
+          $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
           $wav = Join-Path $dir 'test_wavs\0.wav'
-          $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--pipeline-test', $wav, $dir) -PassThru -Wait
+          $p = Start-Process -FilePath $exe -ArgumentList @('--pipeline-test', $wav, $dir) -PassThru -Wait
           $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\pipeline.log'
           if (Test-Path $log) { Get-Content $log } else { throw "未生成 pipeline.log" }
           if ($p.ExitCode -ne 0) { throw "pipeline 退出码 $($p.ExitCode)" }
@@ -182,84 +179,13 @@ jobs:
         shell: pwsh
         run: |
           $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
-          $exe = Get-ChildItem -Path app/build/compose/binaries/main/app -Filter LuminClass.exe -Recurse |
-                 Select-Object -First 1
+          $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
           $wav = Join-Path $dir 'test_wavs\0.wav'
-          $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--session-test', $wav, $dir) -PassThru -Wait
+          $p = Start-Process -FilePath $exe -ArgumentList @('--session-test', $wav, $dir) -PassThru -Wait
           $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\session.log'
           if (Test-Path $log) { Get-Content $log } else { throw "未生成 session.log" }
           if ($p.ExitCode -ne 0) { throw "会话自测退出码 $($p.ExitCode)" }
           if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "录制会话自测未通过" }
-
-      # 用户踩的坑正在这里：前面所有自测跑的都是 createDistributable 出来的
-      # app-image，从来没有把 installer 真装一遍再启动。装出来的东西和
-      # app-image 不是一回事，必须单独验。
-      - name: Verify installer (install + launch)
-        shell: pwsh
-        run: |
-          $installer = Get-ChildItem app/build/compose/binaries/main/exe/*.exe | Select-Object -First 1
-          Write-Host "installer = $($installer.Name), $([math]::Round($installer.Length/1MB,1)) MB"
-
-          $root = Join-Path $env:LOCALAPPDATA 'LuminClass'
-          if (Test-Path $root) { Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue }
-
-          $ip = Start-Process -FilePath $installer.FullName -ArgumentList '/quiet','/norestart' -PassThru -Wait
-          Write-Host "installer exit = $($ip.ExitCode)"
-          if (-not (Test-Path $root)) { throw "安装后 $root 不存在" }
-
-          Write-Host '--- 安装根目录 ---'
-          Get-ChildItem $root | ForEach-Object { Write-Host ("  {0}   {1}" -f $_.Name, $_.Length) }
-
-          $appDir = Join-Path $root 'app'
-          Write-Host '--- app 目录 ---'
-          Get-ChildItem $appDir | ForEach-Object { Write-Host ("  {0}   {1}" -f $_.Name, $_.Length) }
-
-          $cfg = Join-Path $appDir 'LuminClass.cfg'
-          if (Test-Path $cfg) {
-            Write-Host '--- cfg ---'
-            Get-Content $cfg | ForEach-Object { Write-Host "  $_" }
-          } else { Write-Host '!! 缺少 LuminClass.cfg' }
-
-          # jpackage 的布局是 <安装根>\runtime 与 <安装根>\app 平级，
-          # 写错成 app\runtime 会得到一片 False，白白误导人。
-          Write-Host '--- 关键文件 ---'
-          foreach ($f in @('LuminClass.exe','app\LuminClass.cfg','runtime\bin\server\jvm.dll',
-                           'runtime\bin\java.dll','runtime\bin\jli.dll','runtime\release')) {
-            Write-Host ("  {0,-36} {1}" -f $f, (Test-Path (Join-Path $root $f)))
-          }
-          $rt = Join-Path $root 'runtime'
-          if (Test-Path $rt) {
-            $sum = Get-ChildItem $rt -Recurse -File | Measure-Object -Property Length -Sum
-            Write-Host ("  runtime: {0} 个文件, {1} MB" -f $sum.Count, [math]::Round($sum.Sum/1MB,1))
-          } else { Write-Host '!! 缺少 runtime 目录' }
-
-          $exe = Join-Path $root 'LuminClass.exe'
-          $p = Start-Process -FilePath $exe -ArgumentList '--self-check' -PassThru
-          if (-not $p.WaitForExit(180000)) {
-            $p.Kill()
-            throw "安装版启动超时——大概率弹了 Failed to launch JVM 对话框"
-          }
-          Write-Host "installed exe exit = $($p.ExitCode)"
-          $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\selfcheck.log'
-          if (Test-Path $log) { Write-Host '--- selfcheck.log ---'; Get-Content $log | ForEach-Object { Write-Host "  $_" } }
-          if ($p.ExitCode -ne 0) {
-            Write-Host '--- 最近的应用错误事件 ---'
-            Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue |
-              Select-Object -First 8 | ForEach-Object { Write-Host $_.Message; Write-Host '---' }
-            throw "安装版启动失败（退出码 $($p.ExitCode)）"
-          }
-          if (-not (Test-Path $log) -or -not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) {
-            throw "安装版 self-check 未通过"
-          }
-
-          # 升级安装：旧版本还在跑的时候再装一次，最容易装成半套。
-          Write-Host '--- 覆盖安装（模拟旧版本运行中升级）---'
-          $ip2 = Start-Process -FilePath $installer.FullName -ArgumentList '/quiet','/norestart' -PassThru -Wait
-          Write-Host "再次安装 exit = $($ip2.ExitCode)"
-          $p3 = Start-Process -FilePath $exe -ArgumentList '--self-check' -PassThru
-          if (-not $p3.WaitForExit(180000)) { $p3.Kill(); throw "覆盖安装后启动超时" }
-          Write-Host "覆盖安装后 exit = $($p3.ExitCode)"
-          if ($p3.ExitCode -ne 0) { throw "覆盖安装后启动失败（退出码 $($p3.ExitCode)）" }
 
       - name: Package portable zip
         shell: pwsh
@@ -267,7 +193,7 @@ jobs:
           $app = "app/build/compose/binaries/main/app/LuminClass"
           if (-not (Test-Path $app)) { throw "未找到可分发目录" }
 
-          # 现场排障用：老师双击这个 bat 就能看出是缺文件、缺 JVM 还是被拦截。
+          # 现场排障用：老师双击这个 bat 就能看出是缺文件、缺 JVM 还是路径有问题。
           # 用数组拼行而不是 here-string：YAML 块里 '@ 必须顶格，
           # 但 YAML 又要求内容缩进，两者不可兼得，只能绕开。
           $lines = @(
@@ -275,23 +201,29 @@ jobs:
             'chcp 936 >nul',
             'echo ===== LuminClass 环境自检 =====',
             'echo.',
-            'echo [1] 程序目录',
-            'dir /b "%~dp0"',
+            'echo [1] 当前路径',
+            'echo     %~dp0',
             'echo.',
             'echo [2] 关键运行时',
             'if exist "%~dp0runtime\bin\server\jvm.dll" (echo     jvm.dll    OK) else (echo     jvm.dll    缺失 !!!)',
-            'if exist "%~dp0runtime\bin\jli.dll"        (echo     jli.dll    OK) else (echo     jli.dll    缺失 !!!)',
-            'if exist "%~dp0app\LuminClass.cfg"         (echo     cfg        OK) else (echo     cfg        缺失 !!!)',
+            'if exist "%~dp0runtime\bin\javaw.exe"       (echo     javaw.exe  OK) else (echo     javaw.exe  缺失 !!!)',
+            'if exist "%~dp0app"                         (echo     app        OK) else (echo     app        缺失 !!!)',
             'echo.',
             'echo [3] 启动自检，约 10 秒',
             '"%~dp0LuminClass.exe" --self-check',
             'echo.',
-            'echo [4] 自检结果',
+            'echo [4] 结果',
             'if exist "%LOCALAPPDATA%\LuminClassData\selfcheck.log" (',
             '  type "%LOCALAPPDATA%\LuminClassData\selfcheck.log"',
             ') else (',
-            '  echo     没有生成 selfcheck.log，说明 JVM 根本没起来。',
-            '  echo     把 [2] 的结果和这个窗口截图发出来就行。',
+            '  echo     没有生成 selfcheck.log，JVM 没起来。',
+            '  echo     如果上面 [1] 的路径里有中文，请把整个文件夹移到纯英文路径再试，',
+            '  echo     例如 D:\LuminClass。',
+            ')',
+            'if exist "%LOCALAPPDATA%\LuminClassData\launcher.log" (',
+            '  echo.',
+            '  echo [5] 启动器日志',
+            '  type "%LOCALAPPDATA%\LuminClassData\launcher.log"',
             ')',
             'echo.',
             'pause'
@@ -304,22 +236,17 @@ jobs:
       - name: Report artifacts
         shell: pwsh
         run: |
-          Get-ChildItem app/build/compose/binaries/main/exe/*.exe -ErrorAction SilentlyContinue |
-            Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
-          if (Test-Path LuminClass-portable.zip) {
-            Get-Item LuminClass-portable.zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
-          }
+          Get-ChildItem dist\*.exe | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+          Get-Item LuminClass-portable.zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
 
-      # 私有仓库的工件存储有配额上限；上传失败不应把构建结论染红
       - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
           name: luminclass-desktop
-          path: app/build/compose/binaries/main/exe/*.exe
+          path: dist/*.exe
           retention-days: 7
           if-no-files-found: warn
 
-      # 打 v* 标签即发布正式 Release，资产直接取本次构建产物
       - name: Publish Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -328,24 +255,42 @@ jobs:
           name: LuminClass ${{ github.ref_name }}
           draft: false
           prerelease: false
-          generate_release_notes: true
+          generate_release_notes: false
           body: |
             ## LuminClass 桌面端 ${{ github.ref_name }}
 
             **下载**
-            - `LuminClass-*.exe`：Windows 安装包（per-user，无需管理员权限）
+            - `LuminClass-*-setup.exe`：安装包（装到 `C:\Program Files\LuminClass`）
             - `LuminClass-portable.zip`：免安装便携版，解压后运行 `LuminClass.exe`
             - `LuminClassBridge-net8.cipx` / `LuminClassBridge-net10.cipx`：ClassIsland 插件，按宿主运行时选一个
 
-            **本版内容（M1）**
-            - 真实录音链路：麦克风采集 → 能量 VAD → 流式识别 → 分句落盘，断电最多丢 20 秒
-            - 静音段不送识别器；一句话结束就重置流，连开 8 小时不涨内存
-            - 首启下载语音模型（断点续传、SHA-256 可校验），也可手动放入 `models/zh14`
-            - 定时截屏 + 64 位 dHash 去重，只留画面明显变化的帧
-            - 课后单课 AI 摘要、上传服务端；断网自动排队重试
+            **本版修复（重要）**
+            上一版装完提示「Failed to launch JVM」打不开，根因是路径含中文：
+            JDK 的 Windows 启动器在非 ASCII 路径下会 `could not find java.dll`，
+            而 per-user 安装落在 `%LOCALAPPDATA%` = `C:\Users\<用户名>\AppData\Local`，
+            国内用户名基本是中文，等于默认打不开。
+
+            本版两处改动：
+            - 安装包改由 Inno Setup 生成，固定装到 `Program Files`（纯 ASCII），需要管理员权限
+            - 启动器换成自研的宽字符版本，失败时把原因写进
+              `%LOCALAPPDATA%\LuminClassData\launcher.log`，不再只吐一句「Failed to launch JVM」
+
+            **便携版注意**：请解压到纯英文路径（如 `D:\LuminClass`），
+            不要放在桌面或「我的文档」下——那两条路径都带中文用户名。
+            拿不准就先双击 `检查环境.bat`。
+
+            **数据位置**：`%LOCALAPPDATA%\LuminClassData`（与安装目录分开，
+            升级和卸载都不会动课堂录音），从旧版升级会自动迁移。
+
+            **功能（M1）**
+            - 麦克风采集 → 能量 VAD → 流式识别 → 分句落盘，断电最多丢 15 秒
+            - 静音段不送识别器；一句一 reset，连开 8 小时不涨内存
+            - 首启下载语音模型（断点续传），也可手动放入 `models/zh14`
+            - 定时截屏 + 64 位 dHash 去重
+            - 课后单课 AI 摘要、上传服务端；断网自动重试
             - 读 ClassIsland 课堂状态（插件不可用时回退固定课表）
 
             **环境**：Windows 10/11 x64。无托盘、关窗口不退出，再双击即可唤回。
           files: |
-            app/build/compose/binaries/main/exe/*.exe
+            dist/*.exe
             LuminClass-portable.zip

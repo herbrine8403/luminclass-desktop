@@ -26,11 +26,14 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-DefaultDirName={localappdata}\Programs\{#AppName}
+DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-; per-user 安装，不弹 UAC，教室机器上没有管理员也能装
-PrivilegesRequired=lowest
+; 必须装到纯 ASCII 路径：JDK 的 Windows 启动器在非 ASCII 路径下
+; 会报 "could not find java.dll"，程序根本起不来。而 %LOCALAPPDATA%
+; 是 C:\Users\<用户名>\AppData\Local，国内用户名基本是中文。
+; 所以只能走 Program Files，代价是需要管理员权限。
+PrivilegesRequired=admin
 OutputDir=..\dist
 OutputBaseFilename=LuminClass-{#AppVersion}-setup
 Compression=lzma2/max
