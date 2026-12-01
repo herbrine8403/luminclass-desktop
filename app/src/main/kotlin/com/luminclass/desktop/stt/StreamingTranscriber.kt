@@ -1,5 +1,6 @@
 package com.luminclass.desktop.stt
 
+import com.luminclass.desktop.core.Paths
 import com.luminclass.desktop.session.TranscriptSegment
 
 /**
@@ -17,17 +18,35 @@ class StreamingTranscriber(
     private var session: LocalStt.Session = stt.newSession()
     private var sentenceStartMs = 0L
     private var lastText = ""
+    private var lastResetMs = 0L
+
+    /**
+     * 一句话最长只让识别器自己攒 60 秒。
+     *
+     * 教室里空调声、翻书声不断，端点检测可能很长时间不触发，stream 里的特征
+     * 就会一路涨。8 GB 的办公机连开八小时，这个必须兜住。
+     */
+    private val maxSegmentMs = 60_000L
 
     /** 喂一帧；若这句话说完则返回该句，否则返回 null。 */
     fun feed(frame: FloatArray, timeMs: Long): TranscriptSegment? {
         session.accept(frame, sampleRate)
-        if (!session.isEndpoint()) return null
 
-        val text = session.text().trim()
-        session.reset()
-        val start = sentenceStartMs
-        sentenceStartMs = timeMs
-        return emit(start, timeMs, text)
+        if (session.isEndpoint()) {
+            val text = session.text().trim()
+            session.reset()
+            val start = sentenceStartMs
+            sentenceStartMs = timeMs
+            lastResetMs = timeMs
+            return emit(start, timeMs, text)
+        }
+
+        if (timeMs - lastResetMs > maxSegmentMs) {
+            // 没等到端点也要收：宁可切一半，也不能让内存一直涨
+            Paths.log("stt", "超过 ${maxSegmentMs / 1000}s 未见端点，强制收一句")
+            return flush(timeMs)
+        }
+        return null
     }
 
     /** 一段话结束（下课/长时间静音），把尾巴取出来。 */
@@ -35,6 +54,7 @@ class StreamingTranscriber(
         val text = runCatching { session.finish() }.getOrDefault("").trim()
         runCatching { session.close() }
         session = stt.newSession()
+        lastResetMs = timeMs
         val start = sentenceStartMs
         sentenceStartMs = timeMs
         return emit(start, timeMs, text)

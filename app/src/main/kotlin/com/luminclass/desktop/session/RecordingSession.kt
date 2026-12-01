@@ -99,16 +99,19 @@ class RecordingSession(
             val now = timeMs
             val vadResult = vad.accept(frame)
 
-            when (vadResult.kind) {
-                Vad.Kind.SPEECH_START, Vad.Kind.SPEECH -> {
-                    transcriber?.feed(frame, now)?.let { emit(it) }
-                }
-                Vad.Kind.SPEECH_END -> {
-                    transcriber?.feed(frame, now)?.let { emit(it) }
-                    transcriber?.flush(now)?.let { emit(it) }
-                    record.speechMs += vadResult.segmentMs
-                }
-                Vad.Kind.SILENCE -> Unit
+            // 静音帧也必须喂给识别器。
+            //
+            // 流式 zipformer 是靠「听到一段静音」来判定一句话说完的。之前只在
+            // VAD 判为说话时才喂，识别器永远等不到那个静音尾巴，isEndpoint()
+            // 一直为假，只能靠 VAD 硬 flush 强行截断——一句话被拦腰切开，
+            // 模型只看到半截音频，于是「8 点 30 分」就成了「而三十」。
+            //
+            // VAD 现在只负责两件事：统计本节课到底说了多久、以及在日志里
+            // 标出说话区间。切句交回给识别器自己的端点检测。
+            transcriber?.feed(frame, now)?.let { emit(it) }
+
+            if (vadResult.kind == Vad.Kind.SPEECH_END) {
+                record.speechMs += vadResult.segmentMs
             }
             if (now - lastTickAt > 20_000) persist()
         }
