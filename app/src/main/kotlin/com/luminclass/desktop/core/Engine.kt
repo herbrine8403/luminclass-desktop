@@ -259,9 +259,18 @@ class Engine(@Volatile var config: AppConfig) {
             update { it.copy(modelMessage = "后台下载更准的识别模型（约 134 MB），下好自动启用") }
         }
 
+        var lastPct = -1
         val dir = ModelManager.ensure(
             ModelManager.PRIMARY, config.modelUrl, config.modelSha256
-        ) { p, msg -> update { it.copy(modelProgress = p, modelMessage = msg) } }
+        ) { p, msg ->
+            // 每 64 KB 分片刷一次界面，131 MB 就是两千次重组，界面会一卡一卡的。
+            // 只在百分比真的变了才推。
+            val pct = (p * 100).toInt()
+            if (pct != lastPct) {
+                lastPct = pct
+                update { it.copy(modelProgress = p, modelMessage = msg) }
+            }
+        }
 
         if (dir == null) {
             Paths.log("engine", "主模型准备失败，继续用现有模型")

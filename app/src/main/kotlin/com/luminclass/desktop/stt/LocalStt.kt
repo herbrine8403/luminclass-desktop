@@ -7,6 +7,7 @@ import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.WaveReader
+import com.luminclass.desktop.core.Paths
 import java.io.File
 
 /**
@@ -106,6 +107,24 @@ class LocalStt private constructor(
             if (native is SherpaNative.Result.Unavailable) error("原生库不可用: ${native.reason}")
             require(isModelDir(modelDir)) { "不是有效的模型目录: $modelDir" }
 
+            // 架构判断错了不该直接罢工：先按目录名猜，猜错再换另一种。
+            // 用户把模型目录改个名就崩在这里，太脆。
+            val preferred = modelTypeOf(modelDir)
+            val alternate = if (preferred == "zipformer2") "zipformer" else "zipformer2"
+            var lastError: Throwable? = null
+            for (type in listOf(preferred, alternate)) {
+                val loaded = runCatching { LocalStt(build(modelDir, type, threads), modelDir) }
+                loaded.onSuccess {
+                    if (type != preferred) Paths.log("stt", "按 $preferred 加载失败，改以 $type 加载成功")
+                    return it
+                }
+                lastError = loaded.exceptionOrNull()
+                Paths.log("stt", "模型(${modelDir.name}) 按 $type 加载失败: ${lastError?.message}")
+            }
+            throw lastError ?: IllegalStateException("模型加载失败: $modelDir")
+        }
+
+        private fun build(modelDir: File, modelType: String, threads: Int): OnlineRecognizer {
             val modelConfig = OnlineModelConfig.Builder()
                 .setTransducer(
                     OnlineTransducerModelConfig.Builder()
@@ -116,7 +135,7 @@ class LocalStt private constructor(
                 )
                 .setTokens(File(modelDir, "tokens.txt").absolutePath)
                 .setNumThreads(threads)
-                .setModelType(modelTypeOf(modelDir))
+                .setModelType(modelType)
                 .setDebug(false)
                 .build()
 
@@ -132,7 +151,7 @@ class LocalStt private constructor(
                 .setEnableEndpoint(true)
                 .build()
 
-            return LocalStt(OnlineRecognizer(config), modelDir)
+            return OnlineRecognizer(config)
         }
     }
 }
