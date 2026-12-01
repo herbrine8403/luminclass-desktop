@@ -149,12 +149,14 @@ jobs:
             Get-Content $cfg | ForEach-Object { Write-Host "  $_" }
           } else { Write-Host '!! 缺少 LuminClass.cfg' }
 
+          # jpackage 的布局是 <安装根>\runtime 与 <安装根>\app 平级，
+          # 写错成 app\runtime 会得到一片 False，白白误导人。
           Write-Host '--- 关键文件 ---'
-          foreach ($f in @('LuminClass.exe','app\LuminClass.cfg','app\runtime\bin\server\jvm.dll',
-                           'app\runtime\bin\java.dll','app\runtime\bin\jli.dll','app\runtime\release')) {
+          foreach ($f in @('LuminClass.exe','app\LuminClass.cfg','runtime\bin\server\jvm.dll',
+                           'runtime\bin\java.dll','runtime\bin\jli.dll','runtime\release')) {
             Write-Host ("  {0,-36} {1}" -f $f, (Test-Path (Join-Path $root $f)))
           }
-          $rt = Join-Path $appDir 'runtime'
+          $rt = Join-Path $root 'runtime'
           if (Test-Path $rt) {
             $sum = Get-ChildItem $rt -Recurse -File | Measure-Object -Property Length -Sum
             Write-Host ("  runtime: {0} 个文件, {1} MB" -f $sum.Count, [math]::Round($sum.Sum/1MB,1))
@@ -179,15 +181,69 @@ jobs:
             throw "安装版 self-check 未通过"
           }
 
+          # 教室里更常见的是「用户名或路径带中文/空格」：%LOCALAPPDATA% 在
+          # C:\Users\<中文名>\AppData\Local 这种位置。jpackage 的原生 launcher
+          # 历来对非 ASCII 路径敏感，干净 runner 上永远测不出来，只能主动造。
+          $odd = Join-Path $env:TEMP '教室 电脑\LuminClass'
+          New-Item -ItemType Directory -Force -Path $odd | Out-Null
+          Copy-Item (Join-Path $root '*') $odd -Recurse -Force
+          $exe2 = Join-Path $odd 'LuminClass.exe'
+          $p2 = Start-Process -FilePath $exe2 -ArgumentList '--self-check' -PassThru
+          if (-not $p2.WaitForExit(180000)) {
+            $p2.Kill()
+            throw "中文/空格路径下启动超时——jpackage launcher 不认非 ASCII 路径"
+          }
+          Write-Host "中文+空格路径 exit = $($p2.ExitCode)  ($odd)"
+          if ($p2.ExitCode -ne 0) { throw "中文/空格路径下启动失败（退出码 $($p2.ExitCode)）" }
+
+          # 升级安装：旧版本还在跑的时候再装一次，最容易装成半套。
+          Write-Host '--- 覆盖安装（模拟旧版本运行中升级）---'
+          $ip2 = Start-Process -FilePath $installer.FullName -ArgumentList '/quiet','/norestart' -PassThru -Wait
+          Write-Host "再次安装 exit = $($ip2.ExitCode)"
+          $p3 = Start-Process -FilePath $exe -ArgumentList '--self-check' -PassThru
+          if (-not $p3.WaitForExit(180000)) { $p3.Kill(); throw "覆盖安装后启动超时" }
+          Write-Host "覆盖安装后 exit = $($p3.ExitCode)"
+          if ($p3.ExitCode -ne 0) { throw "覆盖安装后启动失败（退出码 $($p3.ExitCode)）" }
+
       - name: Package portable zip
         shell: pwsh
         run: |
           $app = "app/build/compose/binaries/main/app/LuminClass"
-          if (Test-Path $app) {
-            Compress-Archive -Path "$app/*" -DestinationPath "LuminClass-portable.zip" -Force
-          } else {
-            Write-Warning "未找到可分发目录，跳过便携包"
-          }
+          if (-not (Test-Path $app)) { throw "未找到可分发目录" }
+
+          # 现场排障用：老师双击这个 bat 就能看出是缺文件、缺 JVM 还是被拦截。
+          # 用数组拼行而不是 here-string：YAML 块里 '@ 必须顶格，
+          # 但 YAML 又要求内容缩进，两者不可兼得，只能绕开。
+          $lines = @(
+            '@echo off',
+            'chcp 936 >nul',
+            'echo ===== LuminClass 环境自检 =====',
+            'echo.',
+            'echo [1] 程序目录',
+            'dir /b "%~dp0"',
+            'echo.',
+            'echo [2] 关键运行时',
+            'if exist "%~dp0runtime\bin\server\jvm.dll" (echo     jvm.dll    OK) else (echo     jvm.dll    缺失 !!!)',
+            'if exist "%~dp0runtime\bin\jli.dll"        (echo     jli.dll    OK) else (echo     jli.dll    缺失 !!!)',
+            'if exist "%~dp0app\LuminClass.cfg"         (echo     cfg        OK) else (echo     cfg        缺失 !!!)',
+            'echo.',
+            'echo [3] 启动自检，约 10 秒',
+            '"%~dp0LuminClass.exe" --self-check',
+            'echo.',
+            'echo [4] 自检结果',
+            'if exist "%LOCALAPPDATA%\LuminClassData\selfcheck.log" (',
+            '  type "%LOCALAPPDATA%\LuminClassData\selfcheck.log"',
+            ') else (',
+            '  echo     没有生成 selfcheck.log，说明 JVM 根本没起来。',
+            '  echo     把 [2] 的结果和这个窗口截图发出来就行。',
+            ')',
+            'echo.',
+            'pause'
+          )
+          [IO.File]::WriteAllLines((Join-Path $app '检查环境.bat'), $lines, [Text.Encoding]::GetEncoding(936))
+
+          Compress-Archive -Path "$app/*" -DestinationPath "LuminClass-portable.zip" -Force
+          Get-Item LuminClass-portable.zip | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
 
       - name: Report artifacts
         shell: pwsh
