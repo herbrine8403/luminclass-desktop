@@ -151,24 +151,71 @@ static void logTail(const wchar_t *name, wchar_t *out, DWORD cap)
     wcsncat(out, p, cap - wcslen(out) - 1);
 }
 
+/* 失败时把 app.log 另存一份，名字直白点，用户回头找得到。 */
+static void saveCrashLog(void)
+{
+    wchar_t src[MAX_PATH_LONG], dst[MAX_PATH_LONG];
+    if (!dataDir(src, MAX_PATH_LONG))
+        return;
+    wcscpy(dst, src);
+    wcscat(src, L"\\app.log");
+    wcscat(dst, L"\\crash.log");
+    CopyFileW(src, dst, FALSE);
+}
+
 static int fail(const wchar_t *detail, int code, const wchar_t *tail)
 {
     appendLog(detail);
+
+    /* 到底是显卡不行，还是模型/原生库把进程带走了？
+     *
+     * 这两件事在用户眼里长得一模一样——都是"闪一下就没了"，可处理方式完全不同。
+     * 之前一律按显卡问题报，把「模型文件坏了」说成「硬件和软件渲染都没能启动」，
+     * 害得排查在显卡上兜了三圈。sherpa 的 C++ 侧发现元数据缺失是直接 exit(-1)，
+     * 退出码 0xFFFFFFFF，日志里那行 InitEncoder 就是铁证。 */
+    BOOL modelIssue = FALSE;
+    if (tail != NULL) {
+        if (wcsstr(tail, L"metadata") != NULL || wcsstr(tail, L"InitEncoder") != NULL ||
+            wcsstr(tail, L"onnxruntime") != NULL || wcsstr(tail, L"does not exist") != NULL)
+            modelIssue = TRUE;
+    }
+    if ((unsigned)code == 0xFFFFFFFFu || (unsigned)code == 0xC0000005u ||
+        (unsigned)code == 0xC000001Du)
+        modelIssue = TRUE;
+
     if (!g_cli) {
+        saveCrashLog();
+
         static wchar_t msg[4096];
         wcscpy(msg, L"LuminClass 启动失败。\n\n");
-        wcscat(msg, detail);
-        wcscat(msg,
-               L"\n\n常见原因：\n"
-               L"1. 程序放在含中文的路径下（桌面、我的文档都是）——\n"
-               L"   请重新安装到 C:\\Program Files\\LuminClass\n"
-               L"2. 安装文件残缺或被杀毒软件拦截——请重新安装\n"
-               L"3. 显卡驱动太旧导致渲染失败——已自动改用软件渲染仍不行，\n"
-               L"   请把这张截图发给开发者\n\n"
-               L"日志目录：%LOCALAPPDATA%\\LuminClassData\\");
+
+        if (modelIssue) {
+            wcscat(msg,
+                   L"程序在加载语音模型时被系统直接终止——不是显卡的问题。\n"
+                   L"多半是模型文件没下载完整（走代理下 131 MB，断过就容易坏）。\n\n"
+                   L"先恢复上课：把下面这个目录改名或删掉，程序会自动退回到上一个模型。\n"
+                   L"    %LOCALAPPDATA%\\LuminClassData\\models\\xasr\n\n"
+                   L"然后重新打开程序，就可以正常用了。\n"
+                   L"想要新模型，进设置页点「重试模型」重新下载。\n");
+        } else {
+            wcscat(msg, detail);
+            wcscat(msg,
+                   L"\n\n常见原因：\n"
+                   L"1. 程序放在含中文的路径下（桌面、我的文档都是）——\n"
+                   L"   请重新安装到 C:\\Program Files\\LuminClass\n"
+                   L"2. 安装文件残缺或被杀毒软件拦截——请重新安装\n"
+                   L"3. 显卡驱动太旧导致渲染失败——已自动改用软件渲染仍不行\n");
+        }
+
+        {
+            wchar_t buf[128];
+            wsprintfW(buf, L"\n退出码：%u（0x%08X）", (unsigned)code, (unsigned)code);
+            wcscat(msg, buf);
+        }
+        wcscat(msg, L"\n\n日志目录：%LOCALAPPDATA%\\LuminClassData\\");
         if (tail != NULL && tail[0] != L'\0')
             wcsncat(msg, tail, 1500);
-        MessageBoxW(NULL, msg, L"LuminClass", MB_ICONERROR | MB_OK);
+        MessageBoxW(NULL, msg, L"LuminClass 启动失败", MB_ICONERROR | MB_OK);
     }
     return code;
 }

@@ -31,9 +31,109 @@ object ModelManager {
 
     fun isReady(name: String): Boolean = LocalStt.isModelDir(dir(name))
 
-    /** 当前真正能用的模型：优先新模型，没下成/下坏了退回旧的。null 表示一个都没有。 */
-    fun activeDir(): File? =
-        sequenceOf(primaryDir(), legacyDir()).firstOrNull { LocalStt.isModelDir(it) }
+    /**
+     * 被停用的模型。
+     *
+     * 有些坏法 Java 抓不住：sherpa 的 C++ 侧直接访问空指针，进程当场消失，
+     * 连一行异常都留不下。用户看到的是「界面闪一下就没」，重启还是闪——
+     * 因为下次启动照样去加载同一个模型。
+     *
+     * 所以加载前先落个戳，加载成功再抹掉。下次启动发现戳还在，就说明
+     * 上次正是死在这一步，把这个模型停掉，退回能用的那个。宁可准确率低，
+     * 也不能让整个程序打不开。
+     */
+    private val disabledFile: File get() = File(Paths.models, "disabled.txt")
+
+    fun disabled(): Set<String> = runCatching {
+        disabledFile.readLines().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }.getOrDefault(emptySet())
+
+    fun disable(name: String) {
+        if (name.isBlank() || name in disabled()) return
+        runCatching {
+            Paths.models.mkdirs()
+            disabledFile.appendText("$name\n")
+        }
+    }
+
+    fun enable(name: String) {
+        val keep = disabled() - name
+        runCatching {
+            if (keep.isEmpty()) disabledFile.delete()
+            else disabledFile.writeText(keep.joinToString("\n", postfix = "\n"))
+        }
+    }
+
+    /** 当前真正能用的模型：优先新模型，没下成/下坏了/崩过就退回旧的。null 表示一个都没有。 */
+    fun activeDir(): File? {
+        val off = disabled()
+        return sequenceOf(primaryDir(), legacyDir())
+            .filter { it.name !in off }
+            .firstOrNull { LocalStt.isModelDir(it) && (it.name != PRIMARY || verified(it)) }
+    }
+
+    // ------------------------------------------------------------ 完整性
+
+    /**
+     * 已知正确模型的文件指纹。
+     *
+     * 为什么非要有这一步：走 GitHub 代理下 131 MB，断一次就会拿 Range 续传。
+     * 而代理对 Range 的支持并不可靠——回 206 但偏移对不上，拼出来的 zip
+     * **结构完好、内容错位**。ZipInputStream 根本不校验 CRC，于是解压"成功"了，
+     * 解出来的却是一堆错字节。encoder 的元数据少了 query_head_dims，sherpa 的
+     * C++ 侧读到就 exit(-1)，JVM 连异常都抛不出来，用户看到的是「界面闪一下
+     * 就没了」，重装、重启全都没用。
+     *
+     * 校验在解压完成、搬进正式目录之前做。坏包当场扔掉，绝不落到能加载的位置。
+     */
+    private val EXPECTED = linkedMapOf(
+        "encoder.int8.onnx" to "908596dcc137a73b95be908ca55e88caa1b3dbbe8027c171615f4b0609c5eb1e",
+        "decoder.onnx" to "a1cbc9eac2d5e3fb6617a218c67ad6daaa7f4e0fd225f08b2c22ab0413c8c257",
+        "joiner.int8.onnx" to "aedb7fa697b2ab43f20499826fff7c997eea7d67db77be97769aeeeb726e63b3"
+    )
+
+    /** 一次会话里验过就不重复算——155 MB 的 SHA-256 要一秒多，UI 线程等不起。 */
+    @Volatile private var verifiedPath: String? = null
+
+    private fun fingerprintKey(): String = EXPECTED.values.joinToString(",").hashCode().toString()
+
+    /**
+     * 目录里的模型文件是不是原样。
+     *
+     * 算一次就在目录里留个 `.verified` 标记，之后每次启动秒过。重下解压时
+     * 整个目录先删，标记自然跟着没了，不会出现「文件换了但标记还在」。
+     */
+    fun verified(dir: File): Boolean {
+        if (verifiedPath == dir.absolutePath) return true
+        val key = fingerprintKey()
+        val mark = File(dir, ".verified")
+        if (mark.isFile && runCatching { mark.readText().trim() }.getOrNull() == key) {
+            verifiedPath = dir.absolutePath
+            return true
+        }
+        for ((name, want) in EXPECTED) {
+            val f = File(dir, name)
+            if (!f.isFile) {
+                Paths.log("model", "${dir.name} 缺少 $name")
+                return false
+            }
+            val got = runCatching { sha256(f) }.getOrNull()
+            if (got == null || !got.equals(want, ignoreCase = true)) {
+                Paths.log("model", "${dir.name}/$name 指纹不符（期望 $want，实际 ${got ?: "读不出"}）")
+                return false
+            }
+        }
+        runCatching { mark.writeText(key) }
+        verifiedPath = dir.absolutePath
+        return true
+    }
+
+    /** 忽略缓存重新验一次（诊断用）。 */
+    fun verifyFresh(dir: File): Boolean {
+        verifiedPath = null
+        runCatching { File(dir, ".verified").delete() }
+        return verified(dir)
+    }
 
     /**
      * 界面和诊断里显示的名字。
@@ -59,8 +159,23 @@ object ModelManager {
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): File? {
         Paths.ensure()
+
+        // 崩过一次的模型不再自动加载，哪怕文件看起来是完整的——
+        // 文件完整不等于这台机器跑得动它。
+        if (name in disabled()) {
+            onProgress(0f, "模型 $name 已停用（上次加载时程序崩溃）")
+            return null
+        }
+
         val target = dir(name)
-        if (LocalStt.isModelDir(target)) return target
+        if (LocalStt.isModelDir(target)) {
+            // 已有目录也要验。上一次很可能就是"解压成功、内容错位"留下的，
+            // 不验的话每次启动都去加载它，每次都崩。
+            if (name != PRIMARY || verified(target)) return target
+            Paths.log("model", "已有模型 ${name} 指纹不通过，删掉重下")
+            target.deleteRecursively()
+            verifiedPath = null
+        }
 
         // 1) 随包 / 手动放置：exe 同级的 models/<name>
         bundledModel(name)?.let { bundled ->
@@ -80,12 +195,12 @@ object ModelManager {
         }
 
         onProgress(-1f, "解压模型…")
-        return if (extract(name, zip, target) && looksIntact(target)) {
+        return if (extract(name, zip, target)) {
             runCatching { zip.delete() }
             onProgress(1f, "模型就绪")
             target
         } else {
-            onProgress(0f, "模型解压失败")
+            onProgress(0f, "模型包损坏（解压后校验不通过），已丢弃")
             null
         }
     }
@@ -94,8 +209,8 @@ object ModelManager {
      * 解压完再看一眼：文件在不在、够不够大。
      *
      * 代理返回错误页、连接断在半路，都可能留下一个"能解开"但内容残缺的包。
-     * encoder 是模型主体（X-ASR 是 155 MB），小于 5 MB 基本可以断定是残包。
-     * 校验通不过就不写进正式目录，旧模型继续用。
+     * 只查大小是不够的——错位的字节大小照样对。真正的判定在 [verified]，
+     * 这里留着是给没有指纹的老模型兜底。
      */
     private fun looksIntact(dir: File): Boolean {
         if (!LocalStt.isModelDir(dir)) return false
@@ -170,7 +285,15 @@ object ModelManager {
         while (attempt < 2) {
             attempt++
             try {
-                val existing = if (part.isFile) part.length() else 0L
+                // 代理通道一律从头下。
+                //
+                // 它们对 Range 的支持不可靠：回 206，但内容偏移对不上。
+                // 拼出来的 zip 结构完好、内容错位，ZipInputStream 又不校验 CRC，
+                // 解压"成功"了，字节是错的——比明着失败恶劣得多。
+                // 宁可多下一次，也不要一个悄悄坏掉的包。
+                val resumable = url.startsWith("https://github.com/")
+                if (!resumable && part.isFile) part.delete()
+                val existing = if (resumable && part.isFile) part.length() else 0L
                 val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                     connectTimeout = 15_000
                     readTimeout = 30_000
@@ -249,8 +372,25 @@ object ModelManager {
         val root = tmp.walkTopDown().firstOrNull { it.isDirectory && LocalStt.isModelDir(it) }
             ?: tmp.takeIf { LocalStt.isModelDir(it) }
             ?: error("压缩包里找不到模型文件")
+
+        // 在搬进正式目录之前判死活。
+        // 放到加载时才发现，代价是进程被 native 直接带走，用户连原因都看不见。
+        if (name == PRIMARY) {
+            for ((file, want) in EXPECTED) {
+                val f = File(root, file)
+                if (!f.isFile) error("压缩包里缺少 $file")
+                val got = sha256(f)
+                if (!got.equals(want, ignoreCase = true)) {
+                    error("$file 解压后内容损坏（期望 ${want.take(12)}…，实际 ${got.take(12)}…）")
+                }
+            }
+        } else if (!looksIntact(root)) {
+            error("解压后文件不完整")
+        }
+
         target.deleteRecursively()
         target.mkdirs()
+        verifiedPath = null
         root.listFiles()?.forEach { f ->
             if (f.isDirectory) f.copyRecursively(File(target, f.name), overwrite = true)
             else f.copyTo(File(target, f.name), overwrite = true)

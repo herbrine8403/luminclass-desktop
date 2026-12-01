@@ -310,7 +310,7 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
             InfoRow(
                 "模型",
                 if (state.modelReady) {
-                    "${ModelManager.label(ModelManager.activeDir())} · ${ModelManager.activeDir()?.absolutePath.orEmpty()}"
+                    "${state.modelLabel} · ${state.modelPath}"
                 } else state.modelMessage
             )
             Spacer(Modifier.height(16.dp))
@@ -615,7 +615,7 @@ fun SettingsPage(engine: Engine, state: Engine.State) {
             Spacer(Modifier.height(16.dp))
 
             SectionCard("模型与诊断") {
-                InfoRow("模型目录", ModelManager.activeDir()?.absolutePath ?: "未找到")
+                InfoRow("模型目录", state.modelPath.ifBlank { "未加载" })
                 InfoRow("模型状态", if (state.modelReady) "就绪" else state.modelMessage)
                 InfoRow("桥接", if (state.bridgeOnline) "已连接" else "未连接")
                 Spacer(Modifier.height(12.dp))

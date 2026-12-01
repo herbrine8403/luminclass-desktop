@@ -30,6 +30,10 @@ class Engine(@Volatile var config: AppConfig) {
         val modelReady: Boolean = false,
         val modelProgress: Float = 0f,
         val modelMessage: String = "",
+        /** 当前模型的名字与路径。界面只读这两个字段，不自己去翻文件系统——
+         *  组合期做目录 IO 会卡首帧，验指纹更要一秒多。 */
+        val modelLabel: String = "",
+        val modelPath: String = "",
         val recording: Boolean = false,
         val currentLesson: LessonRecord? = null,
         val today: List<LessonRecord> = emptyList(),
@@ -102,10 +106,49 @@ class Engine(@Volatile var config: AppConfig) {
         Paths.ensure()
         Paths.log("engine", "启动 v${BuildInfo.VERSION}")
         SessionStore.markInterrupted()
+        recoverFromLastCrash()
         refresh()
         scheduler = Thread({ loop() }, "luminclass-engine").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    /**
+     * 上次是不是死在「加载模型」这一步？
+     *
+     * [loadStt] 在动 native 之前会写 `model-loading.flag`，成功后才删。进程被
+     * native 崩溃带走时这行删不掉，于是这个文件活着留到下次启动——它本身就是
+     * 现场证据。见到它就把那个模型停用：文件完整不代表这台机器跑得动它。
+     */
+    private fun recoverFromLastCrash() {
+        val flag = File(Paths.data, "model-loading.flag")
+        if (!flag.isFile) return
+        val text = runCatching { flag.readText() }.getOrDefault("")
+        val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        val name = lines.firstOrNull().orEmpty()
+        val at = lines.getOrNull(1).orEmpty()
+        runCatching { flag.delete() }
+        if (name.isBlank()) return
+
+        // 分清两种崩法，处理方式相反：
+        //   文件是原样的 -> 这台机器跑不动它，停用，别再拿它冒险；
+        //   文件本身不对 -> 删掉，让重新下载来接手。
+        // 都按"停用"处理的话，坏包会永远躺在那里，下次还得靠用户手动删。
+        val dir = ModelManager.dir(name)
+        if (ModelManager.verifyFresh(dir)) {
+            ModelManager.disable(name)
+            Paths.log("engine", "模型 $name 文件完整但加载时崩溃（$at），已停用")
+            update {
+                it.copy(
+                    modelMessage = "模型 $name 文件完整，但加载时导致程序崩溃，已停用；" +
+                        "可在设置页点「重试模型」再试一次"
+                )
+            }
+        } else {
+            runCatching { dir.deleteRecursively() }
+            Paths.log("engine", "模型 $name 文件损坏（$at 加载时崩溃），已删除，将重新下载")
+            update { it.copy(modelMessage = "上次下载的模型文件损坏（下载不完整），已清除，正在重新准备") }
         }
     }
 
@@ -303,7 +346,19 @@ class Engine(@Volatile var config: AppConfig) {
         if (stt != null && !force) return
         if (!LocalStt.isModelDir(target)) return
         update { it.copy(phase = "加载识别器", modelMessage = "加载 ${ModelManager.label(target)}…") }
-        runCatching { LocalStt.open(target) }
+
+        // 落戳：native 层遇到坏模型是 exit(-1)，不是抛异常。JVM 连 catch 的机会
+        // 都没有，日志停在上一条就没了。这行文件是唯一能活到下次启动的现场证据。
+        val stamp = File(Paths.data, "model-loading.flag")
+        runCatching {
+            stamp.parentFile?.mkdirs()
+            stamp.writeText("${target.name}\n${LocalDateTime.now()}")
+        }
+
+        val loaded = runCatching { LocalStt.open(target) }
+        runCatching { stamp.delete() }
+
+        loaded
             .onSuccess { fresh ->
                 val old = stt
                 stt = fresh
@@ -312,6 +367,8 @@ class Engine(@Volatile var config: AppConfig) {
                     s.copy(
                         phase = "待机", modelReady = true, modelProgress = 1f,
                         modelMessage = "识别模型 · ${ModelManager.label(target)}",
+                        modelLabel = ModelManager.label(target),
+                        modelPath = target.absolutePath,
                         aiConfigured = AgnesClient(config.agnes).isConfigured(),
                         serverConfigured = HubClient(config.serverUrl, config.serverKey).isConfigured()
                     )
@@ -325,7 +382,12 @@ class Engine(@Volatile var config: AppConfig) {
     }
 
     fun retryModel() {
-        Thread({ ensureModel() }, "luminclass-model").apply { isDaemon = true }.start()
+        Thread({
+            // 手动点「重试」= 我知道它崩过，但想再试一次。
+            // 不解除停用的话，这个按钮在坏模型上永远点不动，等于没有。
+            ModelManager.enable(ModelManager.PRIMARY)
+            ensureModel()
+        }, "luminclass-model").apply { isDaemon = true }.start()
     }
 
     // ---------------------------------------------------------------- 录制
