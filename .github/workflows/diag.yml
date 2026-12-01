@@ -9,6 +9,9 @@ on:
 jobs:
   gui:
     runs-on: windows-latest
+    # 诊断日志要 push 回 diag-log 分支，默认只读 token 推不动
+    permissions:
+      contents: write
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -114,7 +117,26 @@ jobs:
           } catch {
             Add-Problem "脚本出错：$($_.Exception.Message)"
           } finally {
-            $logs = Read-Logs
+            # 注解通道不可靠（这网络下 actions 日志 zip 也下不下来），
+          # 干脆把日志 commit 到 diag-log 分支，外层用 API 直接读文件。
+          try {
+            $dir = 'diag-log'
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            foreach ($k in $logs.Keys) {
+              if ($logs[$k]) { Set-Content -Path (Join-Path $dir "$env:GITHUB_RUN_ID-$k") -Value $logs[$k] -Encoding utf8 }
+            }
+            Set-Content -Path (Join-Path $dir "$env:GITHUB_RUN_ID-summary.txt") `
+              -Value (($problems -join [Environment]::NewLine) + [Environment]::NewLine) -Encoding utf8
+            git config user.name 'diag'
+            git config user.email 'diag@local'
+            git checkout -B diag-log 2>&1 | Out-Null
+            git add -f diag-log
+            git commit -q -m "diag: run $env:GITHUB_RUN_ID" 2>&1 | Out-Null
+            git push -f origin diag-log 2>&1 | Write-Host
+          } catch {
+            Write-Host "上传诊断日志失败：$($_.Exception.Message)"
+          }
+          $logs = Read-Logs
             foreach ($k in $logs.Keys) { Write-Host "--- $k ---"; Write-Host $logs[$k] }
             if ($problems.Count -gt 0) {
               $body = ($problems -join '；') + ' ||| '
