@@ -173,14 +173,38 @@ static int fail(const wchar_t *detail, int code, const wchar_t *tail)
     return code;
 }
 
-/* 拼命令行：javaw -cp "app\*" 主类 [参数]
- * app\* 是相对路径，配合下面的工作目录，命令行里不会出现中文，
+/* 拼命令行：javaw [JVM 选项] -cp "app\*" 主类 [用户参数]
+ *
+ * 这里必须自己复刻 jpackage 写进 LuminClass.cfg 的那几个 -D，原因是
+ * 我们不读 cfg（读它还得解析 INI，而且路径含中文时更麻烦），直接调 javaw。
+ * 漏掉它们的代价是血淋淋的：
+ *
+ *  -Dskiko.library.path=<app 目录>
+ *      jpackage 会把 skiko 的 native 库从 jar 里提出来放进 app\，
+ *      然后靠这个属性告诉 skiko 去哪儿找。漏了它就是
+ *      UnsatisfiedLinkError: RenderNodeContext_nMake —— 界面直接起不来，
+ *      而 `gradle run` 一切正常，因为 Gradle 那边是插件替我们设好的。
+ *
+ *  -Dcompose.application.configure.swing.globals=true
+ *      让 Compose 装配 Swing 的全局设置，缺了容易出现字体/DPI/输入法异常。
+ *
+ *  -Djpackage.app-path=<启动器 exe>
+ *      Startup.exePath() 靠它拿真实 exe；缺了就只能拿到 javaw.exe，
+ *      开机自启写进注册表就成了「启动 javaw 但没主类」，等于自启失效。
+ *
+ * app\* 仍用相对路径 + 工作目录，命令行里不出现中文，
  * 省得再去赌 JVM 对非 ASCII classpath 的解析。 */
-static void buildCmd(wchar_t *cmd, const wchar_t *javaw, const wchar_t *extra)
+static void buildCmd(wchar_t *cmd, const wchar_t *dir, const wchar_t *javaw,
+                     const wchar_t *extra)
 {
     wcscpy(cmd, L"\"");
     wcscat(cmd, javaw);
-    wcscat(cmd, L"\" -cp \"app\\*\" " APP_MAIN_CLASS);
+    wcscat(cmd, L"\" -Dskiko.library.path=\"");
+    wcscat(cmd, dir);
+    wcscat(cmd, L"\\app\" -Dcompose.application.configure.swing.globals=true");
+    wcscat(cmd, L" -Djpackage.app-path=\"");
+    wcscat(cmd, dir);
+    wcscat(cmd, L"\\LuminClass.exe\" -cp \"app\\*\" " APP_MAIN_CLASS);
     if (extra != NULL && extra[0] != L'\0') {
         wcscat(cmd, L" ");
         wcscat(cmd, extra);
@@ -318,7 +342,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
      * 退出码原样透传——CI 全靠这个判断成败。 */
     if (g_cli) {
         static wchar_t cmd[CMD_MAX_LEN];
-        buildCmd(cmd, javaw, lpCmdLine);
+        buildCmd(cmd, dir, javaw, lpCmdLine);
         appendLog(cmd);
 
         PROCESS_INFORMATION pi;
@@ -354,7 +378,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
                    : L"[launcher] 使用默认渲染器");
 
     static wchar_t cmd[CMD_MAX_LEN];
-    buildCmd(cmd, javaw, flag ? L"--software-render" : NULL);
+    buildCmd(cmd, dir, javaw, flag ? L"--software-render" : NULL);
     appendLog(cmd);
 
     PROCESS_INFORMATION pi;
@@ -415,7 +439,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
 
     HANDLE retryLog = openLog(L"app.log", TRUE);
     static wchar_t retry[CMD_MAX_LEN];
-    buildCmd(retry, javaw, L"--software-render");
+    buildCmd(retry, dir, javaw, L"--software-render");
     appendLog(retry);
 
     PROCESS_INFORMATION pi2;

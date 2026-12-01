@@ -86,7 +86,8 @@ jobs:
             if (Test-Path $exe) {
               $fi = Get-Item $exe
               Log "exe = $($fi.FullName)  $($fi.Length) 字节"
-              if ($fi.Length -lt 300000) { Add-Problem "exe 只有 $($fi.Length) 字节，像是 jpackage 默认壳而不是自建启动器" }
+              # jpackage 的默认壳约 300 KB+，自建启动器 140 KB 上下；太小才是空壳
+              if ($fi.Length -lt 100000) { Add-Problem "exe 只有 $($fi.Length) 字节，像是空壳而不是自建启动器" }
             } else { Add-Problem "exe 不存在：$exe" }
             Log "data = $data"
             Log "LOCALAPPDATA = $env:LOCALAPPDATA"
