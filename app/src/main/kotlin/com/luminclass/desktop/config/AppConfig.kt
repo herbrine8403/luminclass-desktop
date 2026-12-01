@@ -54,7 +54,7 @@ data class AppConfig(
     val saveAudio: Boolean = false,
 
     /** ClassIsland 桥接端口。 */
-    val bridgePort: Int = 5137,
+    val bridgePort: Int = 51823,
 
     /** 没有桥接时的兜底课表。 */
     val timetable: List<Period> = defaultTimetable()

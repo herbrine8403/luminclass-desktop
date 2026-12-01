@@ -98,19 +98,20 @@ private fun runGui() {
             }
         }
 
-        if (windowVisible) {
-            val windowState = rememberWindowState(width = 1180.dp, height = 800.dp)
-            Window(
-                onCloseRequest = {
-                    // 静默运行：关窗口不退出，后台继续录；再双击 exe 即可唤回
-                    if (config.silent) windowVisible = false else exitProcess(0)
-                },
-                state = windowState,
-                title = "LuminClass"
-            ) {
-                LuminClassTheme {
-                    LuminClassApp(engine)
-                }
+        val windowState = rememberWindowState(width = 1180.dp, height = 800.dp)
+        // 注意：这里不能用 if (visible) 包住 Window——Compose Desktop 在最后一个窗口
+        // 离开组合时会结束 application，后台就没人录了。必须用 visible 参数隐藏。
+        Window(
+            onCloseRequest = {
+                // 静默运行：关窗口不退出，后台继续录；再双击 exe 即可唤回
+                if (config.silent) windowVisible = false else exitProcess(0)
+            },
+            visible = windowVisible,
+            state = windowState,
+            title = "LuminClass"
+        ) {
+            LuminClassTheme {
+                LuminClassApp(engine)
             }
         }
     }
