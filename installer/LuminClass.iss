@@ -39,8 +39,8 @@ OutputBaseFilename=LuminClass-{#AppVersion}-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#AppExe}
 ; 升级时如果旧版还在后台跑（本程序关窗口不退出），先关掉再替换文件，
 ; 否则会装成半套——这正是旧版「Failed to launch JVM」的另一条成因。
@@ -48,13 +48,11 @@ CloseApplications=yes
 CloseApplicationsFilter=*.exe
 RestartApplications=no
 
-[Languages]
-Name: "cn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
-Name: "en"; MessagesFile: "compiler:Default.isl"
+; 不引外部语言包：Inno Setup 只随附英文，中文属 unofficial 翻译，
+; CI 里不在安装目录中。安装向导就几步，英文够用，别为了翻译把构建搞挂。
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加任务："; Languages: cn
-Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional tasks:"; Languages: en
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional tasks:"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
