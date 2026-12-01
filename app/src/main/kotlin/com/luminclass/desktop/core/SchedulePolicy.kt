@@ -41,8 +41,10 @@ internal object SchedulePolicy {
         active && !manual && period == null ->
             Action.Finish("课表上这节课已结束")
 
-        // 换节次：手动开的课也会让位给新课，否则录音会一直挂在「临时课堂」上
-        active && period != null && period.index != currentIndex ->
+        // 换节次：只有课表自己开的课才换。手动开的课编号是临时编的（第 9 节之类），
+        // 拿它跟课表节次比大小必然不相等——0.2.4 就是在这儿把手动录音秒切成新一节，
+        // 现场看起来仍然像"点完就停"。手动录的课只由老师点结束。
+        active && !manual && period != null && period.index != currentIndex ->
             Action.Switch(period.index, period.subject)
 
         else -> Action.Keep

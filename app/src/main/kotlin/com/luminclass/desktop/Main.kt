@@ -15,6 +15,7 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.luminclass.desktop.audio.AudioCapture
 import com.luminclass.desktop.config.AppConfig
+import com.luminclass.desktop.core.BuildInfo
 import com.luminclass.desktop.core.Engine
 import com.luminclass.desktop.core.Paths
 import com.luminclass.desktop.core.PipelineTest
@@ -61,6 +62,7 @@ fun main(args: Array<String>) {
 
     Paths.ensure()
     runCatching { bootLogFile.writeText("") }
+    bootLog("version=${BuildInfo.VERSION}")
     bootLog("start args=${args.joinToString(" ")}")
     bootLog("os=${System.getProperty("os.name")} ${System.getProperty("os.version")}")
     bootLog("java=${System.getProperty("java.version")} (${System.getProperty("java.vendor")})")

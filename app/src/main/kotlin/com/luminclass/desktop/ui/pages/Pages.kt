@@ -120,7 +120,10 @@ private fun StatusLine(state: Engine.State) {
         Text(
             buildString {
                 append(if (state.modelReady) "本地识别就绪" else state.modelMessage.ifBlank { "准备中" })
-                if (state.bridgeOnline) append(" · ClassIsland 已连接")
+                if (state.bridgeOnline) {
+                    append(" · ClassIsland 已连接")
+                    append(if (state.bridgePhase == "lesson") "（上课中）" else "（当前未上课）")
+                }
                 if (state.serverConfigured) append(" · 服务端已配置")
             },
             style = MaterialTheme.typography.bodySmall,
@@ -178,8 +181,16 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
             HorizontalDivider()
             Spacer(Modifier.height(12.dp))
             InfoRow("麦克风", state.micName.ifBlank { "未打开" })
+            InfoRow("版本", "v" + com.luminclass.desktop.core.BuildInfo.VERSION)
             InfoRow("语音时长", "${state.speechSeconds / 60} 分 ${state.speechSeconds % 60} 秒")
-            InfoRow("ClassIsland", if (state.bridgeOnline) "已连接" else "未连接（用固定课表）")
+            InfoRow(
+                "ClassIsland",
+                when {
+                    !state.bridgeOnline -> "未连接（用固定课表）"
+                    state.bridgePhase == "lesson" -> "已连接 · 上课中"
+                    else -> "已连接 · 当前未上课"
+                }
+            )
             InfoRow("模型", if (state.modelReady) ModelManager.modelDir().absolutePath else state.modelMessage)
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

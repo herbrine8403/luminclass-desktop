@@ -62,9 +62,17 @@ object ScheduleTest {
             )
 
             check(
-                "临时课堂录着，课表进入下一节 → 收尾并开新课",
-                SchedulePolicy.decide(active = true, manual = true, period = history, currentIndex = 9, sttReady = true),
+                "课表自动开的课，进入下一节 → 收尾并开新课",
+                SchedulePolicy.decide(active = true, manual = false, period = history, currentIndex = 4, sttReady = true),
                 SchedulePolicy.Action.Switch(5, "历史")
+            )
+
+            // 桥接报的节次和手动编的临时节次永远不相等，0.2.4 就在这里把手动录音
+            // 秒切成新一节，现场表现和「课表把手动录音收掉」一模一样。
+            check(
+                "临时课堂录着，ClassIsland 报第 5 节 → 不许打断",
+                SchedulePolicy.decide(active = true, manual = true, period = history, currentIndex = 9, sttReady = true),
+                SchedulePolicy.Action.Keep
             )
 
             sb.appendLine("RESULT=${if (pass) "PASS" else "FAIL"}")

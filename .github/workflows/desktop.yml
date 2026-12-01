@@ -48,9 +48,10 @@ jobs:
           $iss = First-Group 'installer\LuminClass.iss' '#define\s+AppVersion\s+"([\d.]+)"'
           $rcRaw = First-Group 'launcher\launcher.rc' 'FILEVERSION\s+([\d,]+)'
           $rcVer = (($rcRaw -split ',')[0..2] -join '.')
-          Write-Host "gradle=$gradle iss=$iss rc=$rcVer"
-          if ($gradle -ne $iss -or $gradle -ne $rcVer) {
-            throw "版本号不一致：build.gradle.kts=$gradle / LuminClass.iss=$iss / launcher.rc=$rcVer"
+          $kt = First-Group 'app\src\main\kotlin\com\luminclass\desktop\core\BuildInfo.kt' 'VERSION\s*=\s*"([\d.]+)"'
+          Write-Host "gradle=$gradle iss=$iss rc=$rcVer kotlin=$kt"
+          if ($gradle -ne $iss -or $gradle -ne $rcVer -or $gradle -ne $kt) {
+            throw "版本号不一致：build.gradle.kts=$gradle / LuminClass.iss=$iss / launcher.rc=$rcVer / BuildInfo.kt=$kt"
           }
 
       # jpackage 自带的启动器在中文路径下会「Failed to launch JVM」，

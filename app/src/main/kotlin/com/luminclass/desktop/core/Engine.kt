@@ -34,6 +34,8 @@ class Engine(@Volatile var config: AppConfig) {
         val today: List<LessonRecord> = emptyList(),
         val micName: String = "",
         val bridgeOnline: Boolean = false,
+        /** ClassIsland 自报的状态：lesson=上课中，其它=没在上课。 */
+        val bridgePhase: String = "",
         val speechSeconds: Long = 0,
         val lastSentence: String = "",
         val pendingUpload: Int = 0,
@@ -75,6 +77,7 @@ class Engine(@Volatile var config: AppConfig) {
     fun start() {
         if (!running.compareAndSet(false, true)) return
         Paths.ensure()
+        Paths.log("engine", "启动 v${BuildInfo.VERSION}")
         SessionStore.markInterrupted()
         refresh()
         scheduler = Thread({ loop() }, "luminclass-engine").apply {
@@ -128,7 +131,7 @@ class Engine(@Volatile var config: AppConfig) {
             sttReady = stt != null
         )) {
             is SchedulePolicy.Action.Start -> startLesson(action.index, action.subject)
-            is SchedulePolicy.Action.Finish -> finishLesson(action.reason)
+            is SchedulePolicy.Action.Finish -> finishLesson(action.reason, notify = true)
             is SchedulePolicy.Action.Switch -> {
                 finishLesson("课表进入下一节（第 ${action.index} 节 ${action.subject}）")
                 startLesson(action.index, action.subject)
@@ -176,7 +179,7 @@ class Engine(@Volatile var config: AppConfig) {
             bridgeSubject = null
             bridgeIndex = 0
         }
-        update { it.copy(bridgeOnline = online) }
+        update { it.copy(bridgeOnline = online, bridgePhase = st?.phase ?: "") }
     }
 
     // ---------------------------------------------------------------- 模型
@@ -228,9 +231,15 @@ class Engine(@Volatile var config: AppConfig) {
     private fun startLesson(index: Int, subject: String) {
         val localStt = stt ?: return
         val today = LocalDate.now()
-        val period = config.timetable.firstOrNull { it.index == index }
-        val startAt = period?.let { LocalDateTime.now().toLocalDate().atTime(it.startTime()) }
-            ?: LocalDateTime.now()
+
+        // 开始时间必须是"真的开始录的那一刻"，不能去课表里查同节次的计划时间。
+        // 之前是 config.timetable.firstOrNull { it.index == index }?.startTime()，
+        // 于是晚上 19 点手动开录、编号又恰好是第 1 节时，时间轴会显示
+        // 「08:00 – 19:2x」，一条横跨 11 小时的记录，看着像数据坏了。
+        // 课表的计划时间属于「应该几点上」，跟「这条录音从几点开始」是两回事，
+        // 后者只能取当前时刻。
+        val startAt = LocalDateTime.now()
+
         val record = LessonRecord(
             id = LessonClock.lessonId(today, index, subject),
             date = today.toString(),
@@ -259,13 +268,20 @@ class Engine(@Volatile var config: AppConfig) {
         Paths.log("engine", "开始录制 $index $subject")
     }
 
-    private fun finishLesson(reason: String = "手动结束") {
+    private fun finishLesson(reason: String = "手动结束", notify: Boolean = false) {
         val s = session ?: return
         session = null
         currentPeriodIndex = -1
         manualSession = false
         val rec = runCatching { s.finish() }.getOrElse { s.record }
-        update { it.copy(phase = "待机", recording = false, currentLesson = null, today = mergeToday(rec)) }
+        update {
+            it.copy(
+                phase = "待机", recording = false, currentLesson = null, today = mergeToday(rec),
+                // 自动结束必须说出来。以前只写日志，界面上就是"录着录着没了"，
+                // 用户除了"怎么回事"没有别的信息可拿。
+                message = if (notify) "录制已自动结束：$reason" else null
+            )
+        }
         Paths.log("engine", "结束录制 ${rec.id}（$reason；${rec.speechMs / 1000}s 语音，${rec.segments.size} 句）")
         postPool.submit { summarizeThenUpload(rec) }
     }
