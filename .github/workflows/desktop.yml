@@ -22,8 +22,6 @@ jobs:
     # 诊断日志要 push 回 diag-log 分支，默认只读 token 推不动
     permissions:
       contents: write
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
 
