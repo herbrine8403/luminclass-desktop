@@ -108,12 +108,13 @@ jobs:
           }
           $javaw = "app/build/compose/binaries/main/app/LuminClass/runtime/bin/javaw.exe"
           if (-not (Test-Path $javaw)) { throw "runtime/bin/javaw.exe 没补齐" }
-          # Compose 的窗口走 AWT/Swing，runtime 里少了 java.desktop 就是启动即崩
-          $javaExe = "app/build/compose/binaries/main/app/LuminClass/runtime/bin/java.exe"
-          if (-not (Test-Path $javaExe)) { throw "runtime/bin/java.exe 不见了" }
-          $mods = & $javaExe --list-modules 2>&1 | Out-String
+          # Compose 的窗口走 AWT/Swing，runtime 里少了 java.desktop 就是启动即崩。
+          # jpackage 会把 java.exe 一起剥掉，所以看 jlink 的 release 文件里的 MODULES 清单。
+          $release = "app/build/compose/binaries/main/app/LuminClass/runtime/release"
+          if (-not (Test-Path $release)) { throw "runtime/release 不存在" }
+          $rel = Get-Content $release -Raw
           foreach ($m in @('java.desktop', 'jdk.unsupported', 'java.logging')) {
-            if ($mods -notmatch [regex]::Escape($m)) { throw "runtime 缺少模块 $m（界面会起不来）" }
+            if ($rel -notmatch [regex]::Escape($m)) { throw "runtime 缺少模块 $m（界面会起不来）" }
           }
           Write-Host '启动器、javaw 与 java.desktop 模块均已就位'
 

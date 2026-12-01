@@ -53,8 +53,9 @@ fun main(args: Array<String>) {
         System.setProperty("sun.java2d.d3d", "false")
     }
 
-    // 带参数即无头模式：出错只落日志，绝不弹框，否则 CI 会卡在对话框上
-    val interactive = args.none { it.startsWith("--") } && !args.contains("--software-render")
+    // 带其它参数即无头模式：出错只落日志，绝不弹框，否则 CI 会卡在对话框上。
+    // --software-render 是启动器自动加的重试开关，属于交互启动，仍要弹框。
+    val interactive = args.none { it != "--software-render" }
     installCrashHandler(interactive)
 
     Paths.ensure()
