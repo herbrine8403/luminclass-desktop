@@ -55,7 +55,7 @@ jobs:
           if (-not $exe) { throw "未找到 LuminClass.exe" }
           Write-Host "exe: $($exe.FullName)"
           $p = Start-Process -FilePath $exe.FullName -ArgumentList '--self-check' -PassThru -Wait
-          $log = Join-Path $env:LOCALAPPDATA 'LuminClass\selfcheck.log'
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\selfcheck.log'
           if (Test-Path $log) { Get-Content $log } else { throw "未生成 selfcheck.log" }
           if ($p.ExitCode -ne 0) { throw "self-check 退出码 $($p.ExitCode)" }
           if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "self-check 未通过" }
@@ -88,7 +88,7 @@ jobs:
           if (-not $exe) { throw "未找到 LuminClass.exe" }
           $wav = Join-Path $dir 'test_wavs\0.wav'
           $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--transcribe', $dir, $wav) -PassThru -Wait
-          $log = Join-Path $env:LOCALAPPDATA 'LuminClass\transcribe.log'
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\transcribe.log'
           if (Test-Path $log) { Get-Content $log } else { throw "未生成 transcribe.log" }
           if ($p.ExitCode -ne 0) { throw "转写退出码 $($p.ExitCode)" }
           if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "转写未产出文本" }
@@ -102,7 +102,7 @@ jobs:
           if (-not $exe) { throw "未找到 LuminClass.exe" }
           $wav = Join-Path $dir 'test_wavs\0.wav'
           $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--pipeline-test', $wav, $dir) -PassThru -Wait
-          $log = Join-Path $env:LOCALAPPDATA 'LuminClass\pipeline.log'
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\pipeline.log'
           if (Test-Path $log) { Get-Content $log } else { throw "未生成 pipeline.log" }
           if ($p.ExitCode -ne 0) { throw "pipeline 退出码 $($p.ExitCode)" }
           if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "全链路自测未通过" }
@@ -115,10 +115,69 @@ jobs:
                  Select-Object -First 1
           $wav = Join-Path $dir 'test_wavs\0.wav'
           $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--session-test', $wav, $dir) -PassThru -Wait
-          $log = Join-Path $env:LOCALAPPDATA 'LuminClass\session.log'
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\session.log'
           if (Test-Path $log) { Get-Content $log } else { throw "未生成 session.log" }
           if ($p.ExitCode -ne 0) { throw "会话自测退出码 $($p.ExitCode)" }
           if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "录制会话自测未通过" }
+
+      # 用户踩的坑正在这里：前面所有自测跑的都是 createDistributable 出来的
+      # app-image，从来没有把 installer 真装一遍再启动。装出来的东西和
+      # app-image 不是一回事，必须单独验。
+      - name: Verify installer (install + launch)
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem app/build/compose/binaries/main/exe/*.exe | Select-Object -First 1
+          Write-Host "installer = $($installer.Name), $([math]::Round($installer.Length/1MB,1)) MB"
+
+          $root = Join-Path $env:LOCALAPPDATA 'LuminClass'
+          if (Test-Path $root) { Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue }
+
+          $ip = Start-Process -FilePath $installer.FullName -ArgumentList '/quiet','/norestart' -PassThru -Wait
+          Write-Host "installer exit = $($ip.ExitCode)"
+          if (-not (Test-Path $root)) { throw "安装后 $root 不存在" }
+
+          Write-Host '--- 安装根目录 ---'
+          Get-ChildItem $root | ForEach-Object { Write-Host ("  {0}   {1}" -f $_.Name, $_.Length) }
+
+          $appDir = Join-Path $root 'app'
+          Write-Host '--- app 目录 ---'
+          Get-ChildItem $appDir | ForEach-Object { Write-Host ("  {0}   {1}" -f $_.Name, $_.Length) }
+
+          $cfg = Join-Path $appDir 'LuminClass.cfg'
+          if (Test-Path $cfg) {
+            Write-Host '--- cfg ---'
+            Get-Content $cfg | ForEach-Object { Write-Host "  $_" }
+          } else { Write-Host '!! 缺少 LuminClass.cfg' }
+
+          Write-Host '--- 关键文件 ---'
+          foreach ($f in @('LuminClass.exe','app\LuminClass.cfg','app\runtime\bin\server\jvm.dll',
+                           'app\runtime\bin\java.dll','app\runtime\bin\jli.dll','app\runtime\release')) {
+            Write-Host ("  {0,-36} {1}" -f $f, (Test-Path (Join-Path $root $f)))
+          }
+          $rt = Join-Path $appDir 'runtime'
+          if (Test-Path $rt) {
+            $sum = Get-ChildItem $rt -Recurse -File | Measure-Object -Property Length -Sum
+            Write-Host ("  runtime: {0} 个文件, {1} MB" -f $sum.Count, [math]::Round($sum.Sum/1MB,1))
+          } else { Write-Host '!! 缺少 runtime 目录' }
+
+          $exe = Join-Path $root 'LuminClass.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--self-check' -PassThru
+          if (-not $p.WaitForExit(180000)) {
+            $p.Kill()
+            throw "安装版启动超时——大概率弹了 Failed to launch JVM 对话框"
+          }
+          Write-Host "installed exe exit = $($p.ExitCode)"
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\selfcheck.log'
+          if (Test-Path $log) { Write-Host '--- selfcheck.log ---'; Get-Content $log | ForEach-Object { Write-Host "  $_" } }
+          if ($p.ExitCode -ne 0) {
+            Write-Host '--- 最近的应用错误事件 ---'
+            Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-10)} -ErrorAction SilentlyContinue |
+              Select-Object -First 8 | ForEach-Object { Write-Host $_.Message; Write-Host '---' }
+            throw "安装版启动失败（退出码 $($p.ExitCode)）"
+          }
+          if (-not (Test-Path $log) -or -not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) {
+            throw "安装版 self-check 未通过"
+          }
 
       - name: Package portable zip
         shell: pwsh
