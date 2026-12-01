@@ -1,6 +1,7 @@
 package com.luminclass.desktop.session
 
 import com.luminclass.desktop.audio.AudioCapture
+import com.luminclass.desktop.audio.AudioSource
 import com.luminclass.desktop.audio.Vad
 import com.luminclass.desktop.capture.Screenshotter
 import com.luminclass.desktop.config.AppConfig
@@ -24,6 +25,7 @@ class RecordingSession(
     val record: LessonRecord,
     private val stt: LocalStt?,
     private val config: AppConfig,
+    private val source: AudioSource = AudioCapture(),
     private val onSentence: (LessonRecord, TranscriptSegment) -> Unit = { _, _ -> }
 ) : AutoCloseable {
 
@@ -32,7 +34,7 @@ class RecordingSession(
     private val processedSamples = AtomicLong(0)
 
     @Volatile private var running = false
-    private var capture: AudioCapture? = null
+    private var capture: AudioSource? = null
     private var worker: Thread? = null
     private var ticker: Thread? = null
     private val vad = Vad()
@@ -58,27 +60,29 @@ class RecordingSession(
             shotter = Screenshotter(File(Paths.sessions, "${record.date}/shots/${record.id}"), config.screenshotMaxPerLesson)
         }
 
-        val cap = AudioCapture(
-            onFrame = { frame ->
-                if (!queue.offer(frame)) {
-                    queue.poll()
-                    queue.offer(frame)
-                    dropped.incrementAndGet()
-                }
-            },
-            onError = { msg ->
-                lastError = msg
-                Paths.log("rec", "采集错误: $msg")
-            }
-        )
+        val cap = source
         capture = cap
-        runCatching { cap.start() }
+        runCatching {
+            cap.start(
+                onFrame = { frame ->
+                    if (!queue.offer(frame)) {
+                        queue.poll()
+                        queue.offer(frame)
+                        dropped.incrementAndGet()
+                    }
+                },
+                onError = { msg ->
+                    lastError = msg
+                    Paths.log("rec", "采集错误: $msg")
+                }
+            )
+        }
             .onFailure {
                 lastError = it.message
                 running = false
                 Paths.log("rec", "启动采集失败: ${it.message}")
             }
-        micName = runCatching { cap.deviceName }.getOrDefault("")
+        micName = cap.deviceName
 
         worker = Thread({ pump() }, "luminclass-rec-${record.id}").apply { isDaemon = true; start() }
         ticker = Thread({ heartbeat() }, "luminclass-tick-${record.id}").apply { isDaemon = true; start() }

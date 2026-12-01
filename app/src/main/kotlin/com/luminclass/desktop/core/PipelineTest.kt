@@ -85,6 +85,8 @@ object PipelineTest {
                 SessionStore.save(record)
                 val readBack = SessionStore.load(record.id, record.date)
                 sb.appendLine("roundtrip=${readBack?.segments?.size == segments.size}")
+                // 自测数据不留在正式记录里，否则首页会多出一条「自测」课
+                runCatching { java.io.File(com.luminclass.desktop.session.SessionStore.dir(record.date), "${record.id}.json").delete() }
                 val pass = segments.isNotEmpty() && text.isNotBlank() && readBack != null
                 sb.appendLine("RESULT=${if (pass) "PASS" else "FAIL"}")
                 log.writeText(sb.toString())

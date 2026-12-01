@@ -16,21 +16,19 @@ import javax.sound.sampled.TargetDataLine
  * 不要指望 AudioSystem 会帮你重采样。
  */
 class AudioCapture(
-    private val targetRate: Int = 16_000,
-    private val onFrame: (FloatArray) -> Unit,
-    private val onError: (String) -> Unit = {}
-) : AutoCloseable {
+    private val targetRate: Int = 16_000
+) : AudioSource, AutoCloseable {
 
     @Volatile private var running = false
     private var thread: Thread? = null
     private var line: TargetDataLine? = null
 
-    var deviceName: String = ""
+    override var deviceName: String = ""
         private set
     var sourceRate: Int = targetRate
         private set
 
-    fun start() {
+    override fun start(onFrame: (FloatArray) -> Unit, onError: (String) -> Unit) {
         check(!running) { "采集已在运行" }
         val opened = openLine()
         line = opened.first
@@ -73,7 +71,7 @@ class AudioCapture(
         thread?.start()
     }
 
-    fun stop() {
+    override fun stop() {
         running = false
         runCatching { line?.stop() }
         runCatching { line?.close() }
@@ -86,36 +84,58 @@ class AudioCapture(
 
     private fun openLine(): Pair<TargetDataLine, String> {
         val preferred = AudioFormat(targetRate.toFloat(), 16, 1, true, false)
+        val formats = listOf(
+            preferred,
+            AudioFormat(48_000f, 16, 1, true, false),
+            AudioFormat(44_100f, 16, 1, true, false),
+            AudioFormat(32_000f, 16, 1, true, false),
+            AudioFormat(22_050f, 16, 1, true, false)
+        )
 
-        fun tryOpen(mixer: Mixer, fmt: AudioFormat): TargetDataLine? {
-            val info = DataLine.Info(TargetDataLine::class.java, fmt)
-            if (!mixer.isLineSupported(info)) return null
-            val candidate = runCatching { mixer.getLine(info) as TargetDataLine }.getOrNull() ?: return null
-            return try {
-                candidate.open(fmt)
-                candidate
-            } catch (_: Throwable) {
-                runCatching { candidate.close() }
-                null
-            }
-        }
+        data class Candidate(val mixer: Mixer, val format: AudioFormat, val score: Int, val name: String)
 
-        runCatching { AudioSystem.getMixer(null) }.getOrNull()?.let { mixer ->
-            tryOpen(mixer, preferred)?.let { return it to mixer.mixerInfo.name }
-        }
-
-        // 退路：找任意支持 16 bit / 单声道的采集线，用设备原生采样率
-        val fallbacks = listOf(48_000, 44_100, 32_000, 22_050)
-            .map { AudioFormat(it.toFloat(), 16, 1, true, false) }
-
+        val candidates = mutableListOf<Candidate>()
         for (info in AudioSystem.getMixerInfo()) {
             val mixer = runCatching { AudioSystem.getMixer(info) }.getOrNull() ?: continue
-            for (fmt in fallbacks) {
-                val l = tryOpen(mixer, fmt) ?: continue
-                return l to info.name
+            for ((rank, fmt) in formats.withIndex()) {
+                val lineInfo = DataLine.Info(TargetDataLine::class.java, fmt)
+                if (!mixer.isLineSupported(lineInfo)) continue
+                candidates += Candidate(mixer, fmt, score(info.name, fmt, rank), info.name)
+                break // 同一设备只用它最合适的格式
             }
         }
-        throw LineUnavailableException("没有可用的麦克风（或系统隐私设置禁止了麦克风访问）")
+        if (candidates.isEmpty()) {
+            throw LineUnavailableException("没有可用的麦克风（或系统隐私设置禁止了麦克风访问）")
+        }
+
+        for (c in candidates.sortedByDescending { it.score }) {
+            val lineInfo = DataLine.Info(TargetDataLine::class.java, c.format)
+            val line = runCatching { c.mixer.getLine(lineInfo) as TargetDataLine }.getOrNull() ?: continue
+            val ok = runCatching { line.open(c.format) }.isSuccess
+            if (ok) return line to c.name
+            runCatching { line.close() }
+        }
+        throw LineUnavailableException("麦克风存在但无法打开（可能被其他程序独占）")
+    }
+
+    /**
+     * 设备打分。
+     *
+     * 教室里最坑的不是没麦克风，而是「立体声混音」「Loopback」这类回环设备——
+     * 它们永远有声音，录出来却是系统播放的声音或者一片静音，
+     * 现场表现为「录上了但一个字都识别不出来」。所以按名字排除，只认麦克风。
+     */
+    private fun score(name: String, format: AudioFormat, rank: Int): Int {
+        val n = name.lowercase()
+        var score = 0
+        if (n.contains("麦克风") || n.contains("microphone") || n.contains("mic ")) score += 100
+        if (n.contains("loopback") || n.contains("立体声混音") || n.contains("stereo mix") ||
+            n.contains("what u hear") || n.contains("混音")
+        ) score -= 300
+        if (n.contains("primary")) score += 10
+        score += (5 - rank) * 4
+        if (format.sampleRate == 16_000f) score += 6
+        return score
     }
 
     private fun toMonoFloat(buf: ByteArray, len: Int, format: AudioFormat): FloatArray {

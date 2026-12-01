@@ -15,6 +15,7 @@ import com.luminclass.desktop.config.AppConfig
 import com.luminclass.desktop.core.Engine
 import com.luminclass.desktop.core.Paths
 import com.luminclass.desktop.core.PipelineTest
+import com.luminclass.desktop.core.SessionTest
 import com.luminclass.desktop.core.SelfCheck
 import com.luminclass.desktop.model.ModelManager
 import com.luminclass.desktop.stt.LocalStt
@@ -49,6 +50,12 @@ fun main(args: Array<String>) {
             val wav = File(args.getOrNull(1) ?: "")
             val modelDir = args.getOrNull(2)?.let(::File) ?: ModelManager.modelDir()
             exitProcess(PipelineTest.run(wav, modelDir))
+        }
+
+        args.firstOrNull() == "--session-test" -> {
+            val wav = File(args.getOrNull(1) ?: "")
+            val modelDir = args.getOrNull(2)?.let(::File) ?: ModelManager.modelDir()
+            exitProcess(SessionTest.run(wav, modelDir))
         }
 
         args.firstOrNull() == "--ensure-model" -> {
@@ -140,11 +147,14 @@ private fun micTest(seconds: Int): Int {
     return try {
         var frames = 0
         var energy = 0.0
-        val cap = AudioCapture(onFrame = { frame ->
-            frames++
-            for (v in frame) energy += v * v
-        })
-        cap.start()
+        val cap = AudioCapture()
+        cap.start(
+            onFrame = { frame ->
+                frames++
+                for (v in frame) energy += v * v
+            },
+            onError = { msg -> sb.appendLine("采集错误=$msg") }
+        )
         Thread.sleep(seconds * 1000L)
         cap.stop()
         val rms = if (frames > 0) sqrt(energy / (frames * 320)).toFloat() else 0f

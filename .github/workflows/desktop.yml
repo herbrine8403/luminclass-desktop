@@ -107,6 +107,19 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "pipeline 退出码 $($p.ExitCode)" }
           if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "全链路自测未通过" }
 
+      - name: Smoke test (recording session)
+        shell: pwsh
+        run: |
+          $dir = Join-Path "${{ github.workspace }}" ".models\zh14"
+          $exe = Get-ChildItem -Path app/build/compose/binaries/main/app -Filter LuminClass.exe -Recurse |
+                 Select-Object -First 1
+          $wav = Join-Path $dir 'test_wavs\0.wav'
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--session-test', $wav, $dir) -PassThru -Wait
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClass\session.log'
+          if (Test-Path $log) { Get-Content $log } else { throw "未生成 session.log" }
+          if ($p.ExitCode -ne 0) { throw "会话自测退出码 $($p.ExitCode)" }
+          if (-not (Select-String -Path $log -Pattern 'RESULT=PASS' -Quiet)) { throw "录制会话自测未通过" }
+
       - name: Package portable zip
         shell: pwsh
         run: |
