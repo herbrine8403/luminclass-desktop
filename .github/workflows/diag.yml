@@ -65,7 +65,11 @@ jobs:
           $exe = Join-Path $appDir 'LuminClass.exe'
           $data = Join-Path $env:LOCALAPPDATA 'LuminClassData'
           $problems = New-Object System.Collections.ArrayList
-          function Add-Problem($m) { [void]$problems.Add($m); Write-Host "PROBLEM: $m" }
+          # 只有 summary.txt 能稳定读回来（actions 日志 zip 和 ::error 注解都靠不住），
+          # 所以关键事实一律往这里塞，出问题不用猜。
+          $notes = New-Object System.Collections.ArrayList
+          function Add-Problem($m) { [void]$problems.Add($m); Write-Host "PROBLEM: $m"; [void]$notes.Add("PROBLEM: $m") }
+          function Log($m) { Write-Host $m; [void]$notes.Add($m) }
 
           function Read-Logs {
             $bag = @{}
@@ -79,9 +83,19 @@ jobs:
           }
 
           try {
+            if (Test-Path $exe) {
+              $fi = Get-Item $exe
+              Log "exe = $($fi.FullName)  $($fi.Length) 字节"
+              if ($fi.Length -lt 300000) { Add-Problem "exe 只有 $($fi.Length) 字节，像是 jpackage 默认壳而不是自建启动器" }
+            } else { Add-Problem "exe 不存在：$exe" }
+            Log "data = $data"
+            Log "LOCALAPPDATA = $env:LOCALAPPDATA"
+            Get-ChildItem (Join-Path $appDir 'runtime\bin') -Filter 'java*.exe' -ErrorAction SilentlyContinue |
+              ForEach-Object { Log "runtime/bin/$($_.Name) = $($_.Length) 字节" }
+
             if (Test-Path $data) { Remove-Item $data -Recurse -Force -ErrorAction SilentlyContinue }
             $p = Start-Process -FilePath $exe -PassThru
-            Write-Host "pid = $($p.Id)"
+            Log "pid = $($p.Id)"
             $boot = Join-Path $data 'boot.log'
             $ready = $false
             $deadline = (Get-Date).AddSeconds(180)
@@ -92,7 +106,7 @@ jobs:
             }
             if ($p.HasExited) { Add-Problem "进程退出，退出码 $($p.ExitCode)" }
             elseif (-not $ready) { Add-Problem '180 秒内没有 GUI=ready' }
-            else { Write-Host 'GUI=ready，界面出来了' }
+            else { Log 'GUI=ready，界面出来了' }
 
             Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
             Start-Sleep -Seconds 2
@@ -107,8 +121,9 @@ jobs:
                       -WorkingDirectory $appDir `
                       -RedirectStandardOutput $so -RedirectStandardError $se -PassThru
                 if (-not $jp.WaitForExit(60000)) { $jp.Kill() }
-                if (Test-Path $so) { Write-Host '--- java stdout ---'; Get-Content $so -Raw | Write-Host }
-                if (Test-Path $se) { Write-Host '--- java stderr ---'; Get-Content $se -Raw | Write-Host }
+                if (Test-Path $so) { Log '--- java stdout ---'; Log ((Get-Content $so -Raw) -replace "`r`n", " >> ") }
+                if (Test-Path $se) { Log '--- java stderr ---'; Log ((Get-Content $se -Raw) -replace "`r`n", " >> ") }
+                Log "java 退出码 = $($jp.ExitCode)"
                 Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
               } else {
                 Add-Problem 'runtime\bin\java.exe 不存在，拿不到 stderr'
@@ -117,27 +132,34 @@ jobs:
           } catch {
             Add-Problem "脚本出错：$($_.Exception.Message)"
           } finally {
-            # 注解通道不可靠（这网络下 actions 日志 zip 也下不下来），
-          # 干脆把日志 commit 到 diag-log 分支，外层用 API 直接读文件。
-          try {
-            $dir = 'diag-log'
-            New-Item -ItemType Directory -Force -Path $dir | Out-Null
-            foreach ($k in $logs.Keys) {
-              if ($logs[$k]) { Set-Content -Path (Join-Path $dir "$env:GITHUB_RUN_ID-$k") -Value $logs[$k] -Encoding utf8 }
+            # 只有 summary.txt 能稳定读回来（actions 日志 zip 和 ::error 注解都靠不住），
+            # 关键事实一律往这里塞，省得下次又靠猜。
+            $logs = Read-Logs
+            foreach ($k in @('launcher.log', 'app.log', 'boot.log', 'fatal.log')) {
+              $f = Join-Path $data $k
+              if (Test-Path $f) { [void]$notes.Add("$k = $((Get-Item $f).Length) 字节") }
+              else { [void]$notes.Add("$k 不存在") }
             }
-            Set-Content -Path (Join-Path $dir "$env:GITHUB_RUN_ID-summary.txt") `
-              -Value (($problems -join [Environment]::NewLine) + [Environment]::NewLine) -Encoding utf8
-            git config user.name 'diag'
-            git config user.email 'diag@local'
-            git checkout -B diag-log 2>&1 | Out-Null
-            git add -f diag-log
-            git commit -q -m "diag: run $env:GITHUB_RUN_ID" 2>&1 | Out-Null
-            git push -f origin diag-log 2>&1 | Write-Host
-          } catch {
-            Write-Host "上传诊断日志失败：$($_.Exception.Message)"
-          }
-          $logs = Read-Logs
             foreach ($k in $logs.Keys) { Write-Host "--- $k ---"; Write-Host $logs[$k] }
+
+            try {
+              $dir = 'diag-log'
+              New-Item -ItemType Directory -Force -Path $dir | Out-Null
+              foreach ($k in $logs.Keys) {
+                if ($logs[$k]) { Set-Content -Path (Join-Path $dir "$env:GITHUB_RUN_ID-$k") -Value $logs[$k] -Encoding utf8 }
+              }
+              Set-Content -Path (Join-Path $dir "$env:GITHUB_RUN_ID-summary.txt") `
+                -Value (($notes -join [Environment]::NewLine) + [Environment]::NewLine) -Encoding utf8
+              git config user.name 'diag'
+              git config user.email 'diag@local'
+              git checkout -B diag-log 2>&1 | Out-Null
+              git add -f diag-log
+              git commit -q -m "diag: run $env:GITHUB_RUN_ID" 2>&1 | Out-Null
+              git push -f origin diag-log 2>&1 | Write-Host
+            } catch {
+              Write-Host "上传诊断日志失败：$($_.Exception.Message)"
+            }
+
             if ($problems.Count -gt 0) {
               $body = ($problems -join '；') + ' ||| '
               foreach ($k in @('fatal.log', 'boot.log', 'app.log', 'launcher.log')) {

@@ -221,7 +221,8 @@ jobs:
           $exe = Join-Path $appDir 'LuminClass.exe'
           $data = Join-Path $env:LOCALAPPDATA 'LuminClassData'
           $problems = New-Object System.Collections.ArrayList
-          function Add-Problem($m) { [void]$problems.Add($m); Write-Host "PROBLEM: $m" }
+          $notes = New-Object System.Collections.ArrayList
+          function Add-Problem($m) { [void]$problems.Add($m); Write-Host "PROBLEM: $m"; [void]$notes.Add("PROBLEM: $m") }
 
           # 日志文件名固定，另外捎上 JVM 自己的 hs_err（native 崩溃时才有）
           function Read-Logs {
@@ -300,8 +301,16 @@ jobs:
           } catch {
             Add-Problem "诊断脚本自身出错：$($_.Exception.Message)"
           } finally {
-            # 注解通道不可靠（这网络下 actions 日志 zip 也下不下来），
-            # 干脆把日志 commit 到 diag-log 分支，外层用 API 直接读文件。
+            # 只有 summary.txt 能稳定读回来（actions 日志 zip 和 ::error 注解都靠不住），
+            # 关键事实一律往这里塞，省得下次又靠猜。
+            $logs = Read-Logs
+            foreach ($k in @('launcher.log', 'app.log', 'boot.log', 'fatal.log')) {
+              $f = Join-Path $data $k
+              if (Test-Path $f) { [void]$notes.Add("$k = $((Get-Item $f).Length) 字节") }
+              else { [void]$notes.Add("$k 不存在") }
+            }
+            foreach ($k in $logs.Keys) { Write-Host "--- $k ---"; Write-Host $logs[$k] }
+
             try {
               $dir = 'diag-log'
               New-Item -ItemType Directory -Force -Path $dir | Out-Null
@@ -309,7 +318,7 @@ jobs:
                 if ($logs[$k]) { Set-Content -Path (Join-Path $dir "$env:GITHUB_RUN_ID-$k") -Value $logs[$k] -Encoding utf8 }
               }
               Set-Content -Path (Join-Path $dir "$env:GITHUB_RUN_ID-summary.txt") `
-                -Value (($problems -join [Environment]::NewLine) + [Environment]::NewLine) -Encoding utf8
+                -Value (($notes -join [Environment]::NewLine) + [Environment]::NewLine) -Encoding utf8
               git config user.name 'diag'
               git config user.email 'diag@local'
               git checkout -B diag-log 2>&1 | Out-Null
@@ -319,31 +328,23 @@ jobs:
             } catch {
               Write-Host "上传诊断日志失败：$($_.Exception.Message)"
             }
-            $logs = Read-Logs
-            foreach ($k in $logs.Keys) {
-              Write-Host "--- $k ---"
-              Write-Host $logs[$k]
-            }
 
             if ($problems.Count -gt 0) {
-              # 这网络下 actions 的日志 zip 下不下来，只能靠注解把关键线索带出来
               $body = ($problems -join '；') + ' ||| '
               foreach ($k in @('fatal.log', 'boot.log', 'app.log', 'launcher.log')) {
                 if ($logs.ContainsKey($k)) {
                   $txt = $logs[$k]
-                  if ($txt.Length -gt 9000) { $txt = $txt.Substring(0, 9000) }
+                  if ($txt.Length -gt 12000) { $txt = $txt.Substring(0, 12000) }
                   $body += "${k}: $txt ||| "
                 }
               }
               $body = $body -replace "`r?`n", ' >> '
               if ($body.Length -gt 60000) { $body = $body.Substring(0, 60000) }
               Write-Host "::error title=GUI 诊断::$body"
+              exit 1
             }
           }
 
-      # 安装路径是 ASCII 了，但数据目录仍在 %LOCALAPPDATA%，而真实用户的
-      # 用户名是中文。模型的 native 库要解压到 TEMP 再 LoadLibrary，
-      # 这条路必须单独验一遍，否则装好了也白装。
       - name: Smoke test (Chinese LOCALAPPDATA)
         shell: pwsh
         run: |
