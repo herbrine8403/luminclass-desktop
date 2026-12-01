@@ -46,10 +46,30 @@ compose.desktop {
             // 交付物必须是 .exe 安装包（jpackage 的 exe 类型，Windows 上由 WiX 生成）
             targetFormats(TargetFormat.Exe)
             packageName = "LuminClass"
-            packageVersion = "0.2.1"
+            packageVersion = "0.2.2"
             description = "LuminClass Desktop"
             vendor = "LuminClass"
             copyright = "© 2026 LuminClass"
+
+            /*
+             * jdeps 推出来的模块集合不一定够：Compose 的窗口走 AWT/Swing，
+             * 少一个 java.desktop 就是启动即 NoClassDefFoundError——而 javaw
+             * 没有控制台，表现正好是「双击没反应，界面也不出现」。
+             * 所以这里显式补齐，宁可 runtime 大几 MB。
+             */
+            modules(
+                "java.desktop",
+                "java.logging",
+                "java.management",
+                "java.naming",
+                "java.sql",
+                "java.xml",
+                "jdk.unsupported",
+                "jdk.unsupported.desktop",
+                "jdk.crypto.ec",
+                "jdk.charsets",
+                "java.instrument"
+            )
 
             windows {
                 menuGroup = "LuminClass"
@@ -58,6 +78,8 @@ compose.desktop {
                 perUserInstall = true
                 dirChooser = true
                 upgradeUuid = "f323be15-b947-4e74-8103-8a085e513509"
+                // 给 jpackage 壳也带上图标（真正发布的是自建启动器，见下面 doLast）
+                iconFile.set(rootProject.layout.projectDirectory.file("launcher/luminclass.ico"))
             }
         }
     }

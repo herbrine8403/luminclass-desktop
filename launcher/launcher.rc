@@ -1,0 +1,41 @@
+// LuminClass 启动器的资源脚本
+// ---------------------------------------------------------------------------
+// 只干两件事：
+//   1. 塞应用图标（不塞的话资源管理器里就是一个白板图标——这正是 0.2.1
+//      换成自建启动器后「图标消失」的原因）；
+//   2. 写版本信息，老师报问题时能直接在文件属性里看到装的是哪一版。
+//
+// 编译（必须先进到本目录，图标用的是相对路径）：
+//     cd launcher && rc /nologo /fo launcher.res launcher.rc
+//     cl ... launcher.c launcher.res /link ... user32.lib
+//
+// VERSIONINFO 的 FILEVERSION 需要与 installer/LuminClass.iss 的 AppVersion
+// 和 app/build.gradle.kts 的 packageVersion 保持一致（CI 会核对）。
+// 字符串刻意用英文：rc.exe 对无 BOM 的 UTF-8 中文会乱码。
+
+1 ICON "luminclass.ico"
+
+1 VERSIONINFO
+FILEVERSION     0,2,2,0
+PRODUCTVERSION  0,2,2,0
+FILEOS          0x40004L
+FILETYPE        0x1L
+{
+    BLOCK "StringFileInfo"
+    {
+        BLOCK "040904B0"
+        {
+            VALUE "CompanyName",      "LuminClass"
+            VALUE "FileDescription",  "LuminClass Desktop"
+            VALUE "FileVersion",      "0.2.2"
+            VALUE "InternalName",     "LuminClass"
+            VALUE "OriginalFilename", "LuminClass.exe"
+            VALUE "ProductName",      "LuminClass"
+            VALUE "ProductVersion",   "0.2.2"
+        }
+    }
+    BLOCK "VarFileInfo"
+    {
+        VALUE "Translation", 0x409, 1200
+    }
+}

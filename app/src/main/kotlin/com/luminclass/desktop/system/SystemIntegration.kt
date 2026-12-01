@@ -6,15 +6,31 @@ import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.file.StandardOpenOption
 
-/** 开机自启：写 HKCU\...\Run，不需要管理员权限。 */
+/**
+ * 开机自启：写 HKCU\...\Run，不需要管理员权限。
+ */
 object Startup {
     private const val KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
     private const val NAME = "LuminClass"
     private val isWindows = System.getProperty("os.name").lowercase().contains("win")
 
+    /**
+     * 要写进注册表的那条命令。
+     *
+     * 必须是启动器 exe，不能是 javaw——我们的启动器把工作目录设成安装目录，
+     * 所以 exe 就在 user.dir 旁边直接判断即可（这条路径带中文也没关系，
+     * 注册表本来就是 UTF-16）。以前退回 `ProcessHandle.command()` 会写进
+     * runtime\bin\javaw.exe，开机时 javaw 没有主类，等于自启失效。
+     */
     fun exePath(): String {
-        // jpackage 用 jpackage.app-path 指向真实 exe；开发态退回 java 命令
-        System.getProperty("jpackage.app-path")?.let { return it }
+        System.getProperty("jpackage.app-path")?.let { if (File(it).isFile) return it }
+
+        val cwd = System.getProperty("user.dir")
+        if (cwd != null) {
+            val exe = File(cwd, "LuminClass.exe")
+            if (exe.isFile) return exe.absolutePath
+        }
+
         val cmd = ProcessHandle.current().info().command().orElse("")
         return cmd.ifBlank { "javaw" }
     }
@@ -67,6 +83,37 @@ class SingleInstance private constructor(private val lock: FileLock?, private va
             } else false
         }
 
+        /** 常驻实例已经把窗口亮出来了，给第二个实例回个话。 */
+        fun ackShow() {
+            runCatching {
+                File(Paths.data, "show.ack").writeText(System.currentTimeMillis().toString())
+            }
+        }
+
+        /**
+         * 第二个实例：请求显示主界面，并等常驻实例应答。
+         *
+         * 返回 false 意味着「有人占着锁但不理人」——旧版本残留、或进程卡死。
+         * 这种情况必须给用户一句人话，否则就是「双击没反应」。
+         */
+        fun requestShow(timeoutMs: Long = 4000): Boolean {
+            Paths.ensure()
+            val ack = File(Paths.data, "show.ack")
+            runCatching { ack.delete() }
+            runCatching {
+                File(Paths.data, "show.flag").writeText(System.currentTimeMillis().toString())
+            }
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                if (ack.isFile) {
+                    runCatching { ack.delete() }
+                    return true
+                }
+                Thread.sleep(100)
+            }
+            return false
+        }
+
         fun acquire(): SingleInstance {
             Paths.ensure()
             val file = File(Paths.data, "instance.lock")
@@ -75,12 +122,7 @@ class SingleInstance private constructor(private val lock: FileLock?, private va
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE
             )
             val lock = runCatching { channel.tryLock() }.getOrNull()
-            if (lock == null) {
-                runCatching {
-                    File(Paths.data, "show.flag").writeText(System.currentTimeMillis().toString())
-                }
-                channel.close()
-            }
+            if (lock == null) channel.close()
             return SingleInstance(lock, channel)
         }
     }

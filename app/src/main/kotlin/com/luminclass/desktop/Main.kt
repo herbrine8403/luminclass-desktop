@@ -6,6 +6,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.painter.BitmapPainter
+import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.res.loadImageBitmap
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
@@ -25,6 +28,9 @@ import com.luminclass.desktop.ui.LuminClassApp
 import com.luminclass.desktop.ui.theme.LuminClassTheme
 import kotlinx.coroutines.delay
 import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.time.LocalDateTime
 import kotlin.math.sqrt
 import kotlin.system.exitProcess
 
@@ -33,9 +39,33 @@ import kotlin.system.exitProcess
  *
  * 无头模式都把结果写进 `%LOCALAPPDATA%\LuminClassData\*.log`（见 [Paths.data]）：
  * jpackage 产出的是 GUI 子系统程序，CI 里拿不到 stdout，只能落盘再读文件断言。
+ *
+ * 双击启动这条路尤其不能"静默失败"：javaw 没有控制台，异常默认凭空消失，
+ * 用户只看到"双击没反应"。所以这里全程落 [bootLog]，未捕获异常另外写
+ * fatal.log 并弹一个能截图的对话框。
  */
 fun main(args: Array<String>) {
+    // 必须赶在 Skiko 第一次取渲染器之前设置，所以放在方法第一行。
+    // 启动器在硬件渲染失败会自动带这个参数重试一次（见 launcher/launcher.c）。
+    if (args.contains("--software-render")) {
+        System.setProperty("skiko.renderApi", "SOFTWARE")
+        System.setProperty("sun.java2d.opengl", "false")
+        System.setProperty("sun.java2d.d3d", "false")
+    }
+
+    // 带参数即无头模式：出错只落日志，绝不弹框，否则 CI 会卡在对话框上
+    val interactive = args.none { it.startsWith("--") } && !args.contains("--software-render")
+    installCrashHandler(interactive)
+
     Paths.ensure()
+    runCatching { bootLogFile.writeText("") }
+    bootLog("start args=${args.joinToString(" ")}")
+    bootLog("os=${System.getProperty("os.name")} ${System.getProperty("os.version")}")
+    bootLog("java=${System.getProperty("java.version")} (${System.getProperty("java.vendor")})")
+    bootLog("data=${Paths.data.absolutePath}")
+    bootLog("user.dir=${System.getProperty("user.dir")}")
+    bootLog("renderApi=${System.getProperty("skiko.renderApi") ?: "(default)"}")
+    bootLog("screen=${runCatching { java.awt.Toolkit.getDefaultToolkit().screenSize }.getOrNull()}")
 
     when {
         args.contains("--self-check") -> exitProcess(SelfCheck.run())
@@ -73,55 +103,157 @@ fun main(args: Array<String>) {
             exitProcess(micTest(seconds))
         }
 
-        else -> runGui()
+        else -> exitProcess(runGui())
     }
 }
 
-private fun runGui() {
+private fun runGui(): Int {
     val instance = SingleInstance.acquire()
     if (!instance.isPrimary) {
-        // 已有一个常驻实例：写旗标让它亮出窗口，自己立刻退出
-        exitProcess(0)
+        // 已有一个常驻实例：请它把窗口亮出来，自己立刻退出。
+        // 对方没应答（旧版本残留、或进程卡死）时要说人话，不能继续装死。
+        val ack = runCatching { SingleInstance.requestShow() }.getOrDefault(false)
+        bootLog("第二个实例：请求显示主界面，应答=$ack")
+        if (!ack) reportStaleInstance()
+        return 0
     }
-    val config = AppConfig.load()
+
+    val config = runCatching { AppConfig.load() }.getOrElse {
+        reportFatal("读取配置失败", it, interactive = true)
+        return 2
+    }
     if (config.autoStart) runCatching { Startup.setEnabled(true) }
+    bootLog("autostart=${config.autoStart} silent=${config.silent} config=${Paths.config.absolutePath}")
 
-    application {
-        val engine = remember { Engine(config) }
-        var windowVisible by remember { mutableStateOf(true) }
+    return try {
+        application {
+            bootLog("application 已进入")
+            val engine = remember { Engine(config) }
+            var windowVisible by remember { mutableStateOf(true) }
 
-        DisposableEffect(Unit) {
-            engine.start()
-            onDispose {
-                engine.stop()
-                instance.close()
+            DisposableEffect(Unit) {
+                engine.start()
+                onDispose {
+                    engine.stop()
+                    instance.close()
+                }
+            }
+
+            LaunchedEffect(Unit) {
+                while (true) {
+                    if (SingleInstance.showRequested()) {
+                        windowVisible = true
+                        runCatching { SingleInstance.ackShow() }
+                        bootLog("收到二次启动请求，主界面已唤回")
+                    }
+                    delay(1000)
+                }
+            }
+
+            val windowState = rememberWindowState(width = 1180.dp, height = 800.dp)
+            // 注意：这里不能用 if (visible) 包住 Window——Compose Desktop 在最后一个窗口
+            // 离开组合时会结束 application，后台就没人录了。必须用 visible 参数隐藏。
+            Window(
+                onCloseRequest = {
+                    // 静默运行：关窗口不退出，后台继续录；再双击 exe 即可唤回
+                    if (config.silent) {
+                        windowVisible = false
+                        bootLog("窗口已隐藏（后台继续运行，双击 exe 可唤回）")
+                    } else {
+                        exitProcess(0)
+                    }
+                },
+                visible = windowVisible,
+                state = windowState,
+                title = "LuminClass",
+                icon = appIcon
+            ) {
+                LaunchedEffect(Unit) {
+                    // CI 靠这行确认"界面真的画出来了"，而不是进程活着就算过
+                    bootLog("GUI=ready")
+                }
+                LuminClassTheme {
+                    LuminClassApp(engine)
+                }
             }
         }
-
-        LaunchedEffect(Unit) {
-            while (true) {
-                if (SingleInstance.showRequested()) windowVisible = true
-                delay(1000)
-            }
-        }
-
-        val windowState = rememberWindowState(width = 1180.dp, height = 800.dp)
-        // 注意：这里不能用 if (visible) 包住 Window——Compose Desktop 在最后一个窗口
-        // 离开组合时会结束 application，后台就没人录了。必须用 visible 参数隐藏。
-        Window(
-            onCloseRequest = {
-                // 静默运行：关窗口不退出，后台继续录；再双击 exe 即可唤回
-                if (config.silent) windowVisible = false else exitProcess(0)
-            },
-            visible = windowVisible,
-            state = windowState,
-            title = "LuminClass"
-        ) {
-            LuminClassTheme {
-                LuminClassApp(engine)
-            }
-        }
+        0
+    } catch (t: Throwable) {
+        // 走到这里说明窗口根本没建起来：写 fatal.log，弹框，让启动器看到非零退出码后
+        // 自动换软件渲染重试一次。
+        reportFatal("GUI 启动失败", t, interactive = true)
+        2
     }
+}
+
+/** 写启动引导日志：从双击到界面出现的每一步都留痕，避免"没反应"无从下手。 */
+internal val bootLogFile: File by lazy { File(Paths.data, "boot.log") }
+
+internal fun bootLog(message: String) {
+    runCatching {
+        bootLogFile.appendText("${LocalDateTime.now()} $message\n")
+    }
+}
+
+private fun installCrashHandler(interactive: Boolean) {
+    Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+        reportFatal("未捕获异常 @${thread.name}", error, interactive)
+    }
+}
+
+/** 把异常同时写进 fatal.log 和界面——老师截个图就能定位，不用远程桌面。 */
+internal fun reportFatal(where: String, error: Throwable, interactive: Boolean) {
+    val stack = StringWriter().also { error.printStackTrace(PrintWriter(it)) }.toString()
+    val text = buildString {
+        appendLine("time=${LocalDateTime.now()}")
+        appendLine("where=$where")
+        appendLine("os=${System.getProperty("os.name")} ${System.getProperty("os.version")}")
+        appendLine("java=${System.getProperty("java.version")} (${System.getProperty("java.vendor")})")
+        appendLine("renderApi=${System.getProperty("skiko.renderApi") ?: "(default)"}")
+        appendLine("user.dir=${System.getProperty("user.dir")}")
+        appendLine("headless=${runCatching { java.awt.GraphicsEnvironment.isHeadless() }.getOrNull()}")
+        appendLine(stack)
+    }
+    runCatching { File(Paths.data, "fatal.log").appendText(text + "\n") }
+    Paths.log("fatal", "$where: ${error::class.simpleName}: ${error.message}")
+    bootLog("FATAL $where: ${error::class.simpleName}: ${error.message}")
+
+    if (!interactive) return
+    runCatching {
+        javax.swing.JOptionPane.showMessageDialog(
+            null,
+            "LuminClass 没能启动：${error.message ?: error::class.simpleName}\n\n" +
+                "详细信息已写入\n%LOCALAPPDATA%\\LuminClassData\\fatal.log\n\n" +
+                "请截下这张图发给开发者。",
+            "LuminClass",
+            javax.swing.JOptionPane.ERROR_MESSAGE
+        )
+    }
+}
+
+/** 二次双击但老进程不理会时的提示：这是"双击没反应"的常见真相。 */
+private fun reportStaleInstance() {
+    val msg = "检测到 LuminClass 已在后台运行，但它没有响应这次唤回。\n\n" +
+        "多半是旧版本残留的进程。请打开任务管理器结束 LuminClass，\n" +
+        "或直接重启电脑，然后再双击一次。\n\n" +
+        "日志：%LOCALAPPDATA%\\LuminClassData\\launcher.log"
+    runCatching {
+        javax.swing.JOptionPane.showMessageDialog(
+            null, msg, "LuminClass", javax.swing.JOptionPane.WARNING_MESSAGE
+        )
+    }
+}
+
+/**
+ * 窗口图标。exe 的图标由 launcher.rc 嵌进 PE 资源，这里管的是标题栏和 Alt+Tab；
+ * 加载失败不能让整个界面起不来，所以全程 runCatching。
+ */
+private val appIcon: Painter? by lazy {
+    runCatching {
+        val stream = ClassLoader.getSystemClassLoader().getResourceAsStream("icon.png")
+            ?: return@runCatching null
+        stream.use { BitmapPainter(loadImageBitmap(it)) }
+    }.getOrNull()
 }
 
 private fun transcribeToFile(modelDir: File, wav: File): Int {

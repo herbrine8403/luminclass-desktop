@@ -31,3 +31,6 @@ secrets/
 .models/
 # CI 用 MSVC 现场编译，不入库
 launcher/LuminClass.exe
+
+# MSVC 资源编译产物
+launcher/*.res

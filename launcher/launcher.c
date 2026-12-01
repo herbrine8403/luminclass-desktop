@@ -13,17 +13,22 @@
  *
  * 这不是小概率事件：per-user 安装落在 %LOCALAPPDATA%，而国内 Windows
  * 用户名基本都是中文，也就是 C:\Users\张三\AppData\Local\LuminClass。
- * 换句话说，对相当一部分老师来说，官方安装包装完必然打不开。
  *
- * 所以这里用全宽字符 API 重写启动过程，并做两件事绕开老壳的坑：
- *   1. 路径全程 wchar_t，不用 ANSI；
- *   2. classpath 用相对路径 app\*，命令行里根本不出现中文。
+ * 所以这里用全宽字符 API 重写启动过程，并做三件事：
+ *   1. 路径全程 wchar_t，classpath 用相对路径 app\*，命令行里不出现中文；
+ *   2. 把 java 的 stdout/stderr 重定向到 app.log——javaw 是 GUI 子系统程序，
+ *      没有控制台，JVM 里的异常本来会凭空消失，用户只看到「双击没反应」；
+ *   3. 双击启动时当看门狗：子进程若在 25 秒内退出，先静默换软件渲染重试一次
+ *      （课堂机显卡驱动千奇百怪，Skia 硬件渲染失败是常见死法），
+ *      还是不行才弹框，并把日志尾巴一起显示出来。
  *
- * 另外 jpackage 会把 runtime 里的 java.exe / javaw.exe 剥掉，所以
- * 打包时需要从构建用的 JDK 补一份 javaw.exe 进 runtime\bin。
+ * 另外 jpackage 会把 runtime 里的 java.exe / javaw.exe 剥掉，所以打包时需要
+ * 从构建用的 JDK 补一份 javaw.exe 进 runtime\bin。
  *
- * 排障：任何一步失败都会追加到 %LOCALAPPDATA%\LuminClassData\launcher.log。
- * 命令行模式下（带参数）只写日志不弹框，否则无人值守会卡在对话框上。
+ * 注意：wsprintfW 单次最多输出 1024 个字符，超长文本用 wcscat 拼。
+ *
+ * 日志：%LOCALAPPDATA%\LuminClassData\launcher.log（追加）
+ *       %LOCALAPPDATA%\LuminClassData\app.log     （每次双击覆盖）
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -31,6 +36,10 @@
 #define APP_MAIN_CLASS L"com.luminclass.desktop.MainKt"
 #define MAX_PATH_LONG  1024
 #define CMD_MAX_LEN    32768
+#define GUI_TIMEOUT_MS 25000
+#define TAIL_BYTES     2400
+
+static BOOL g_cli = FALSE; /* 带参数启动：无人值守，绝不弹框 */
 
 static BOOL fileExists(const wchar_t *path)
 {
@@ -38,21 +47,40 @@ static BOOL fileExists(const wchar_t *path)
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
 }
 
-static void appendLog(const wchar_t *text)
+/* 数据目录：%LOCALAPPDATA%\LuminClassData（与安装目录分开，卸载不删录音） */
+static BOOL dataDir(wchar_t *out, DWORD cap)
+{
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", out, cap);
+    if (n == 0 || n >= cap)
+        return FALSE;
+    if (out[n - 1] != L'\\')
+        wcscat(out, L"\\");
+    wcscat(out, L"LuminClassData");
+    CreateDirectoryW(out, NULL);
+    return TRUE;
+}
+
+static HANDLE openLog(const wchar_t *name, BOOL append)
 {
     wchar_t path[MAX_PATH_LONG];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH_LONG);
-    if (n == 0 || n >= MAX_PATH_LONG)
-        return;
+    if (!dataDir(path, MAX_PATH_LONG))
+        return INVALID_HANDLE_VALUE;
+    wcscat(path, L"\\");
+    wcscat(path, name);
 
-    if (path[n - 1] != L'\\')
-        wcscat(path, L"\\");
-    wcscat(path, L"LuminClassData");
-    CreateDirectoryW(path, NULL);
-    wcscat(path, L"\\launcher.log");
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE; /* 子进程要接这个句柄 */
 
-    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    return CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       &sa, append ? OPEN_ALWAYS : CREATE_ALWAYS,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static void appendLog(const wchar_t *text)
+{
+    HANDLE h = openLog(L"launcher.log", TRUE);
     if (h == INVALID_HANDLE_VALUE)
         return;
 
@@ -70,102 +98,339 @@ static void appendLog(const wchar_t *text)
     CloseHandle(h);
 }
 
-/* 双击启动时给用户看一个能读懂的框；命令行模式只落日志，避免卡住调用方。 */
-static int fail(const wchar_t *detail, int code, BOOL interactive)
+/* 取日志尾巴，塞进弹框——让老师截个图就能定位问题，不用教他找文件。 */
+static void logTail(const wchar_t *name, wchar_t *out, DWORD cap)
+{
+    out[0] = L'\0';
+    wchar_t path[MAX_PATH_LONG];
+    if (!dataDir(path, MAX_PATH_LONG))
+        return;
+    wcscat(path, L"\\");
+    wcscat(path, name);
+
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(h, &size) || size.QuadPart == 0) {
+        CloseHandle(h);
+        return;
+    }
+
+    DWORD start = (size.QuadPart > TAIL_BYTES) ? (DWORD)(size.QuadPart - TAIL_BYTES) : 0;
+    SetFilePointer(h, (LONG)start, NULL, FILE_BEGIN);
+
+    char buf[TAIL_BYTES + 1];
+    DWORD read = 0;
+    ReadFile(h, buf, TAIL_BYTES, &read, NULL);
+    buf[read] = '\0';
+    CloseHandle(h);
+    if (read == 0)
+        return;
+
+    static wchar_t wide[TAIL_BYTES + 1];
+    int got = MultiByteToWideChar(CP_UTF8, 0, buf, (int)read, wide, TAIL_BYTES);
+    if (got <= 0)
+        got = MultiByteToWideChar(CP_ACP, 0, buf, (int)read, wide, TAIL_BYTES);
+    if (got <= 0)
+        return;
+    wide[got] = L'\0';
+
+    /* 只保留最后若干行，弹框不至于撑爆屏幕 */
+    wchar_t *p = wide;
+    while (got - (int)(p - wide) > 700) {
+        wchar_t *nl = wcschr(p, L'\n');
+        if (nl == NULL)
+            break;
+        p = nl + 1;
+    }
+
+    wcscat(out, L"\n\n--- app.log ---\n");
+    wcsncat(out, p, cap - wcslen(out) - 1);
+}
+
+static int fail(const wchar_t *detail, int code, const wchar_t *tail)
 {
     appendLog(detail);
-    if (interactive) {
-        wchar_t msg[2048];
-        wsprintfW(msg,
-                  L"LuminClass 启动失败。\n\n%s\n\n"
-                  L"常见原因：\n"
-                  L"1. 程序放在含中文的路径下（桌面、我的文档都是）——\n"
-                  L"   请整个文件夹移到纯英文路径，例如 D:\\LuminClass\n"
-                  L"2. 安装文件残缺或被杀毒软件拦截——请重新安装\n\n"
-                  L"日志：%%LOCALAPPDATA%%\\LuminClassData\\launcher.log",
-                  detail);
+    if (!g_cli) {
+        static wchar_t msg[4096];
+        wcscpy(msg, L"LuminClass 启动失败。\n\n");
+        wcscat(msg, detail);
+        wcscat(msg,
+               L"\n\n常见原因：\n"
+               L"1. 程序放在含中文的路径下（桌面、我的文档都是）——\n"
+               L"   请重新安装到 C:\\Program Files\\LuminClass\n"
+               L"2. 安装文件残缺或被杀毒软件拦截——请重新安装\n"
+               L"3. 显卡驱动太旧导致渲染失败——已自动改用软件渲染仍不行，\n"
+               L"   请把这张截图发给开发者\n\n"
+               L"日志目录：%LOCALAPPDATA%\\LuminClassData\\");
+        if (tail != NULL && tail[0] != L'\0')
+            wcsncat(msg, tail, 1500);
         MessageBoxW(NULL, msg, L"LuminClass", MB_ICONERROR | MB_OK);
     }
     return code;
 }
 
+/* 拼命令行：javaw -cp "app\*" 主类 [参数]
+ * app\* 是相对路径，配合下面的工作目录，命令行里不会出现中文，
+ * 省得再去赌 JVM 对非 ASCII classpath 的解析。 */
+static void buildCmd(wchar_t *cmd, const wchar_t *javaw, const wchar_t *extra)
+{
+    wcscpy(cmd, L"\"");
+    wcscat(cmd, javaw);
+    wcscat(cmd, L"\" -cp \"app\\*\" " APP_MAIN_CLASS);
+    if (extra != NULL && extra[0] != L'\0') {
+        wcscat(cmd, L" ");
+        wcscat(cmd, extra);
+    }
+}
+
+/* Windows 要求 STARTF_USESTDHANDLES 里三个句柄都有效且可继承。
+ * 双击启动时没有控制台，GetStdHandle 会返回 NULL，那就把 NUL 给 stdin。 */
+static HANDLE openNul(void)
+{
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    return CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       &sa, OPEN_EXISTING, 0, NULL);
+}
+
+/* 硬件渲染翻车一次之后就记住，下次直接软件渲染，不再让老师等 25 秒的空白。 */
+static BOOL softwareFlag(void)
+{
+    wchar_t path[MAX_PATH_LONG];
+    if (!dataDir(path, MAX_PATH_LONG))
+        return FALSE;
+    wcscat(path, L"\\software-render.flag");
+    return fileExists(path);
+}
+
+static void setSoftwareFlag(void)
+{
+    wchar_t path[MAX_PATH_LONG];
+    if (!dataDir(path, MAX_PATH_LONG))
+        return;
+    wcscat(path, L"\\software-render.flag");
+
+    HANDLE h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    DWORD wrote = 0;
+    WriteFile(h, "1", 1, &wrote, NULL);
+    CloseHandle(h);
+}
+
+static BOOL spawn(const wchar_t *dir, wchar_t *cmd, HANDLE out, HANDLE in, PROCESS_INFORMATION *pi)
+{
+    STARTUPINFOW si;
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    if (out != INVALID_HANDLE_VALUE) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = (in != INVALID_HANDLE_VALUE) ? in : GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = out;
+        si.hStdError = out;
+    }
+    ZeroMemory(pi, sizeof(*pi));
+    /* 不能直接用 cmd：CreateProcessW 允许就地改写命令行 */
+    return CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0, NULL, dir, &si, pi);
+}
+
+static void logUnsigned(const wchar_t *prefix, DWORD value)
+{
+    wchar_t line[128];
+    wsprintfW(line, L"%s%u", prefix, (unsigned)value);
+    appendLog(line);
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nShow)
 {
-    BOOL cli = (lpCmdLine != NULL && lpCmdLine[0] != L'\0');
+    (void)hInst;
+    (void)hPrev;
+    (void)nShow;
+
+    g_cli = (lpCmdLine != NULL && lpCmdLine[0] != L'\0');
 
     wchar_t dir[MAX_PATH_LONG];
     DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH_LONG);
     if (n == 0 || n >= MAX_PATH_LONG)
-        return fail(L"读取自身路径失败", 3, cli);
+        return fail(L"读取自身路径失败", 3, NULL);
 
     wchar_t *slash = wcsrchr(dir, L'\\');
     if (slash == NULL)
-        return fail(L"自身路径不含目录分隔符", 3, cli);
+        return fail(L"自身路径不含目录分隔符", 3, NULL);
     *slash = L'\0';
 
     wchar_t javaw[MAX_PATH_LONG];
     wcscpy(javaw, dir);
     wcscat(javaw, L"\\runtime\\bin\\javaw.exe");
 
+    appendLog(g_cli ? L"[launcher] ---- CLI ----" : L"[launcher] ---- GUI ----");
     {
-        wchar_t line[MAX_PATH_LONG + 64];
-        wsprintfW(line, L"[launcher] dir=%s", dir);
+        static wchar_t line[MAX_PATH_LONG + 64];
+        wcscpy(line, L"[launcher] dir=");
+        wcscat(line, dir);
         appendLog(line);
-        wsprintfW(line, L"[launcher] javaw=%s exists=%d", javaw, (int)fileExists(javaw));
+        wcscpy(line, L"[launcher] javaw=");
+        wcscat(line, javaw);
         appendLog(line);
     }
 
     if (!fileExists(javaw))
-        return fail(L"缺少 runtime\\bin\\javaw.exe，程序文件不完整，请重新安装", 4, cli);
+        return fail(L"缺少 runtime\\bin\\javaw.exe，程序文件不完整，请重新安装", 4, NULL);
 
     wchar_t appDir[MAX_PATH_LONG];
     wcscpy(appDir, dir);
     wcscat(appDir, L"\\app");
     if (GetFileAttributesW(appDir) == INVALID_FILE_ATTRIBUTES)
-        return fail(L"缺少 app 目录，程序文件不完整，请重新安装", 4, cli);
+        return fail(L"缺少 app 目录，程序文件不完整，请重新安装", 4, NULL);
 
-    /* javaw -cp "app\*" 主类 [参数...]
-     * app\* 是相对路径，配合下面的工作目录，命令行里不会出现中文，
-     * 省得再去赌 JVM 对非 ASCII classpath 的解析。 */
-    static wchar_t cmd[CMD_MAX_LEN];
-    wcscpy(cmd, L"\"");
-    wcscat(cmd, javaw);
-    wcscat(cmd, L"\" -cp \"app\\*\" " APP_MAIN_CLASS);
-    if (cli) {
-        wcscat(cmd, L" ");
-        wcscat(cmd, lpCmdLine);
-    }
-    appendLog(cmd);
+    /* 命令行模式：输出直接继承调用方的控制台（检查环境.bat 要看得到），
+     * 退出码原样透传——CI 全靠这个判断成败。 */
+    if (g_cli) {
+        static wchar_t cmd[CMD_MAX_LEN];
+        buildCmd(cmd, javaw, lpCmdLine);
+        appendLog(cmd);
 
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    ZeroMemory(&pi, sizeof(pi));
-
-    if (!CreateProcessW(javaw, cmd, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi)) {
-        wchar_t detail[MAX_PATH_LONG + 128];
-        wsprintfW(detail, L"启动 javaw 失败，错误码 %lu", GetLastError());
-        return fail(detail, 2, cli);
-    }
-
-    /* 带参数时（--self-check / --transcribe / --session-test …）同步等待，
-     * 把子进程退出码原样透传出去——CI 和无头模式都靠这个判断成败。
-     * 双击启动则立刻返回，窗口自己活着，不占用调用方。 */
-    if (cli) {
+        PROCESS_INFORMATION pi;
+        if (!spawn(dir, cmd, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, &pi)) {
+            wchar_t detail[128];
+            wcscpy(detail, L"启动 javaw 失败，错误码 ");
+            {
+                wchar_t num[16];
+                wsprintfW(num, L"%u", (unsigned)GetLastError());
+                wcscat(detail, num);
+            }
+            return fail(detail, 2, NULL);
+        }
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 0;
         GetExitCodeProcess(pi.hProcess, &code);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
 
-        wchar_t line[64];
-        wsprintfW(line, L"[launcher] child exit=%lu", code);
-        appendLog(line);
+        logUnsigned(L"[launcher] child exit=", code);
         return (int)code;
     }
 
+    /* 双击启动：JVM 的输出没有控制台可去，重定向进 app.log（每次覆盖）。 */
+    HANDLE appLog = openLog(L"app.log", FALSE);
+    HANDLE nul = openNul();
+
+    BOOL flag = softwareFlag();
+    appendLog(flag ? L"[launcher] 上次用的是软件渲染，本次直接沿用"
+                   : L"[launcher] 使用默认渲染器");
+
+    static wchar_t cmd[CMD_MAX_LEN];
+    buildCmd(cmd, javaw, flag ? L"--software-render" : NULL);
+    appendLog(cmd);
+
+    PROCESS_INFORMATION pi;
+    if (!spawn(dir, cmd, appLog, nul, &pi)) {
+        if (appLog != INVALID_HANDLE_VALUE)
+            CloseHandle(appLog);
+        if (nul != INVALID_HANDLE_VALUE)
+            CloseHandle(nul);
+        return fail(L"启动 javaw 失败，程序文件可能被杀毒软件占用", 2, NULL);
+    }
+
+    DWORD wait = WaitForSingleObject(pi.hProcess, GUI_TIMEOUT_MS);
+    if (wait == WAIT_TIMEOUT) {
+        /* 正常：界面已经起来，进程常驻（关窗口只隐藏不退出） */
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (appLog != INVALID_HANDLE_VALUE)
+            CloseHandle(appLog);
+        if (nul != INVALID_HANDLE_VALUE)
+            CloseHandle(nul);
+        return 0;
+    }
+
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    return 0;
+    if (appLog != INVALID_HANDLE_VALUE)
+        CloseHandle(appLog);
+
+    /* exit 0 说明是「已有实例」主动让位，或者用户自己退出了，不算失败 */
+    if (code == 0) {
+        appendLog(L"[launcher] 子进程正常退出（可能已有实例在运行）");
+        if (nul != INVALID_HANDLE_VALUE)
+            CloseHandle(nul);
+        return 0;
+    }
+
+    logUnsigned(L"[launcher] 启动失败，退出码=", code);
+
+    if (flag) {
+        /* 已经是软件渲染还挂，多半不是渲染的问题，别再无谓重试一遍 */
+        static wchar_t tail[TAIL_BYTES + 64];
+        logTail(L"app.log", tail, TAIL_BYTES);
+        if (nul != INVALID_HANDLE_VALUE)
+            CloseHandle(nul);
+        return fail(L"软件渲染下也没能启动。", (int)code, tail);
+    }
+
+    appendLog(L"[launcher] 可能是显卡渲染问题，改用软件渲染重试");
+
+    HANDLE retryLog = openLog(L"app.log", TRUE);
+    static wchar_t retry[CMD_MAX_LEN];
+    buildCmd(retry, javaw, L"--software-render");
+    appendLog(retry);
+
+    PROCESS_INFORMATION pi2;
+    if (!spawn(dir, retry, retryLog, nul, &pi2)) {
+        if (retryLog != INVALID_HANDLE_VALUE)
+            CloseHandle(retryLog);
+        if (nul != INVALID_HANDLE_VALUE)
+            CloseHandle(nul);
+        return fail(L"软件渲染重试也启动不了 javaw", 2, NULL);
+    }
+
+    DWORD wait2 = WaitForSingleObject(pi2.hProcess, GUI_TIMEOUT_MS);
+    if (wait2 == WAIT_TIMEOUT) {
+        appendLog(L"[launcher] 软件渲染启动成功，已记住这个选择");
+        setSoftwareFlag();
+        CloseHandle(pi2.hThread);
+        CloseHandle(pi2.hProcess);
+        if (retryLog != INVALID_HANDLE_VALUE)
+            CloseHandle(retryLog);
+        if (nul != INVALID_HANDLE_VALUE)
+            CloseHandle(nul);
+        return 0;
+    }
+
+    DWORD code2 = 0;
+    GetExitCodeProcess(pi2.hProcess, &code2);
+    CloseHandle(pi2.hThread);
+    CloseHandle(pi2.hProcess);
+    if (retryLog != INVALID_HANDLE_VALUE)
+        CloseHandle(retryLog);
+    if (nul != INVALID_HANDLE_VALUE)
+        CloseHandle(nul);
+
+    if (code2 == 0) {
+        appendLog(L"[launcher] 软件渲染重试时子进程正常退出（已有实例）");
+        return 0;
+    }
+
+    {
+        static wchar_t tail[TAIL_BYTES + 64];
+        wchar_t detail[256];
+        wcscpy(detail, L"硬件渲染和软件渲染都没能启动（退出码 ");
+        {
+            wchar_t num[16];
+            wsprintfW(num, L"%u", (unsigned)code2);
+            wcscat(detail, num);
+        }
+        wcscat(detail, L"）");
+        logTail(L"app.log", tail, TAIL_BYTES);
+        return fail(detail, (int)code2, tail);
+    }
 }

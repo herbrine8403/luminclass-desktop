@@ -14,7 +14,7 @@
 ; 产物：dist\LuminClass-<版本>-setup.exe
 
 #define AppName        "LuminClass"
-#define AppVersion     "0.2.1"
+#define AppVersion     "0.2.2"
 #define AppPublisher   "LuminClass"
 #define AppExe         "LuminClass.exe"
 #define SourceDir      "..\app\build\compose\binaries\main\app\LuminClass"
@@ -42,6 +42,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\{#AppExe}
+; 安装包自己的图标 + 快捷方式图标，都用启动器那份 ico
+SetupIconFile=..\launcher\luminclass.ico
 ; 升级时如果旧版还在后台跑（本程序关窗口不退出），先关掉再替换文件，
 ; 否则会装成半套——这正是旧版「Failed to launch JVM」的另一条成因。
 CloseApplications=yes
@@ -58,8 +60,8 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppExe}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppExe}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "运行 {#AppName}"; Flags: nowait postinstall skipifsilent
