@@ -184,17 +184,43 @@ jobs:
           # 教室里更常见的是「用户名或路径带中文/空格」：%LOCALAPPDATA% 在
           # C:\Users\<中文名>\AppData\Local 这种位置。jpackage 的原生 launcher
           # 历来对非 ASCII 路径敏感，干净 runner 上永远测不出来，只能主动造。
-          $odd = Join-Path $env:TEMP '教室 电脑\LuminClass'
-          New-Item -ItemType Directory -Force -Path $odd | Out-Null
-          Copy-Item (Join-Path $root '*') $odd -Recurse -Force
-          $exe2 = Join-Path $odd 'LuminClass.exe'
-          $p2 = Start-Process -FilePath $exe2 -ArgumentList '--self-check' -PassThru
-          if (-not $p2.WaitForExit(180000)) {
-            $p2.Kill()
-            throw "中文/空格路径下启动超时——jpackage launcher 不认非 ASCII 路径"
+          #
+          # 同时验证另一件事：如果 launcher 挂了，直接用 runtime 里的 javaw
+          # 能不能起来。能起来就说明只是壳的问题，java 本身没问题。
+          $cases = @(
+            @{ n = '纯中文';  d = '教室电脑' },
+            @{ n = '纯空格';  d = 'Class Room' },
+            @{ n = 'ASCII对照'; d = 'plain_dir' }
+          )
+          $bad = @()
+          foreach ($c in $cases) {
+            $dest = Join-Path $env:TEMP (Join-Path $c.d 'LuminClass')
+            if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            Copy-Item (Join-Path $root '*') $dest -Recurse -Force
+
+            $exe3 = Join-Path $dest 'LuminClass.exe'
+            $px = Start-Process -FilePath $exe3 -ArgumentList '--self-check' -PassThru
+            if (-not $px.WaitForExit(120000)) { $px.Kill(); $code = 'timeout' } else { $code = $px.ExitCode }
+            Write-Host ("  [{0}] {1} -> launcher exit = {2}" -f $c.n, $dest, $code)
+
+            if ($code -ne 0) {
+              $bad += $c.n
+              $jexe = Join-Path $dest 'runtime\bin\javaw.exe'
+              if (Test-Path $jexe) {
+                $glob = Join-Path $dest 'app\*'
+                $pj = Start-Process -FilePath $jexe -WorkingDirectory $dest -PassThru `
+                      -ArgumentList "-cp `"$glob`" com.luminclass.desktop.MainKt --self-check"
+                if (-not $pj.WaitForExit(120000)) { $pj.Kill(); $jc = 'timeout' } else { $jc = $pj.ExitCode }
+                Write-Host ("       javaw 直启 exit = {0}" -f $jc)
+              } else {
+                Write-Host '       找不到 runtime\bin\javaw.exe'
+              }
+            }
+            Remove-Item $dest -Recurse -Force -ErrorAction SilentlyContinue
           }
-          Write-Host "中文+空格路径 exit = $($p2.ExitCode)  ($odd)"
-          if ($p2.ExitCode -ne 0) { throw "中文/空格路径下启动失败（退出码 $($p2.ExitCode)）" }
+          if ($bad.Count -gt 0) { throw "jpackage launcher 在以下路径下起不来: $($bad -join ', ')" }
+          Write-Host 'launcher 在中文/空格/ASCII 三种路径下均正常'
 
           # 升级安装：旧版本还在跑的时候再装一次，最容易装成半套。
           Write-Host '--- 覆盖安装（模拟旧版本运行中升级）---'
