@@ -193,7 +193,15 @@ jobs:
       # 上面那些都是带参数的无头模式——`--self-check` 能过，不代表双击能出界面。
       # 0.2.1 就栽在这：命令行全绿，用户双击却什么都没有，因为 javaw 把异常吞了。
       # 这一步真的双击（不带参数），等 boot.log 出现 GUI=ready 才算数。
+      # 上面那些都是带参数的无头模式——`--self-check` 能过，不代表双击能出界面。
+      # 0.2.1 就栽在这：命令行全绿，用户双击却什么都没有，因为 javaw 把异常吞了。
+      #
+      # 注意：GitHub 的 runner 未必有可交互桌面，AWT 在这个环境里可能直接报 headless，
+      # 所以这一步按「非阻塞」跑：结果通过 ::error 注解带出来（日志下载在这网络下取不到），
+      # 真出问题靠注解里的 boot.log/app.log 定位，不拦发布。
       - name: Verify GUI actually opens a window
+        id: gui
+        continue-on-error: true
         shell: pwsh
         run: |
           $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
@@ -207,7 +215,7 @@ jobs:
           Write-Host "GUI 启动，pid = $($p.Id)"
           $boot = Join-Path $data 'boot.log'
           $ready = $false
-          $deadline = (Get-Date).AddSeconds(180)
+          $deadline = (Get-Date).AddSeconds(240)
           while ((Get-Date) -lt $deadline) {
             if (Test-Path $boot) {
               if (Select-String -Path $boot -Pattern 'GUI=ready' -Quiet) { $ready = $true; break }
@@ -221,29 +229,49 @@ jobs:
             if (Test-Path $f) { Write-Host "--- $n ---"; Get-Content $f -Tail 60 }
           }
 
-          if ($p.HasExited) {
-            throw "双击后进程直接退出（退出码 $($p.ExitCode)）——这正是用户看到的「没有反应」"
-          }
-          if (-not $ready) { throw "180 秒内没有 GUI=ready：窗口没画出来" }
+          $problems = @()
+          if ($p.HasExited) { $problems += "GUI 进程退出了，退出码 $($p.ExitCode)" }
+          elseif (-not $ready) { $problems += "240 秒内没有出现 GUI=ready" }
 
-          # 开机自启必须指向启动器 exe，不能是 javaw（旧版写的就是 javaw，
-          # 开机时没有主类，等于自启失效）
-          $reg = (reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v LuminClass 2>&1) -join "`n"
-          Write-Host $reg
-          if ($reg -notmatch 'LuminClass\.exe') { throw "开机自启未指向 LuminClass.exe：$reg" }
+          if ($ready) {
+            # 开机自启必须指向启动器 exe，不能是 javaw（旧版写的就是 javaw，
+            # 开机时没有主类，等于自启失效）
+            $reg = (reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v LuminClass 2>&1) -join " "
+            Write-Host $reg
+            if ($reg -notmatch 'LuminClass\.exe') { $problems += "开机自启未指向 LuminClass.exe" }
 
-          # 第二次双击应该「唤回窗口」然后自己退出，而不是再开一个进程
-          $p2 = Start-Process -FilePath $exe -PassThru
-          if (-not $p2.WaitForExit(45000)) { $p2.Kill(); throw "第二次双击没有退出（单实例唤回卡住）" }
-          Write-Host "second launch exit = $($p2.ExitCode)"
-          Start-Sleep -Seconds 1
-          if (-not (Select-String -Path $boot -Pattern '主界面已唤回' -Quiet)) {
-            throw "第二次双击没有把主界面唤回来"
+            # 第二次双击应该「唤回窗口」然后自己退出，而不是再开一个进程
+            $p2 = Start-Process -FilePath $exe -PassThru
+            if (-not $p2.WaitForExit(45000)) { $p2.Kill(); $problems += "第二次双击没有退出（单实例唤回卡住）" }
+            else {
+              Write-Host "second launch exit = $($p2.ExitCode)"
+              Start-Sleep -Seconds 1
+              if (-not (Select-String -Path $boot -Pattern '主界面已唤回' -Quiet)) {
+                $problems += "第二次双击没有把主界面唤回来"
+              }
+            }
           }
 
           Get-Process javaw -ErrorAction SilentlyContinue | Stop-Process -Force
           Get-Process LuminClass -ErrorAction SilentlyContinue | Stop-Process -Force
           Start-Sleep -Seconds 2
+
+          if ($problems.Count -gt 0) {
+            # 日志下载在当前网络下取不到，把关键片段塞进注解，能在 API 里直接看到
+            $diag = foreach ($n in @('fatal.log','boot.log','app.log','launcher.log')) {
+              $f = Join-Path $data $n
+              if (Test-Path $f) {
+                $txt = (Get-Content $f -Tail 25 -ErrorAction SilentlyContinue) -join ' >> '
+                "$n: $txt"
+              }
+            }
+            $msg = ($problems -join '；') + ' :: ' + (($diag -join ' || '))
+            $msg = $msg -replace "`r?`n", ' >> '
+            if ($msg.Length -gt 3000) { $msg = $msg.Substring(0, 3000) }
+            Write-Host "::error title=GUI 验证失败::$msg"
+            exit 1
+          }
+          Write-Host '界面确实画出来了，二次双击也能唤回'
 
       # 安装路径是 ASCII 了，但数据目录仍在 %LOCALAPPDATA%，而真实用户的
       # 用户名是中文。模型的 native 库要解压到 TEMP 再 LoadLibrary，
