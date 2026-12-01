@@ -55,16 +55,11 @@ jobs:
         shell: pwsh
         run: gradle :app:build --no-daemon --stacktrace
 
-      - name: Package EXE
+      # packageExe 并不依赖 createDistributable，不显式跑就没有 app-image 目录，
+      # 启动器替换也就不会发生。顺序必须是：建镜像 -> 换壳 -> 打包。
+      - name: Create app image
         shell: pwsh
-        run: gradle :app:packageExe --no-daemon --stacktrace
-
-      - name: Verify EXE produced
-        shell: pwsh
-        run: |
-          $files = Get-ChildItem app/build/compose/binaries/main/exe/*.exe -ErrorAction SilentlyContinue
-          if (-not $files) { throw "未生成 .exe 安装包" }
-          $files | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+        run: gradle :app:createDistributable --no-daemon --stacktrace
 
       - name: Verify launcher replaced
         shell: pwsh
@@ -79,6 +74,17 @@ jobs:
           $javaw = "app/build/compose/binaries/main/app/LuminClass/runtime/bin/javaw.exe"
           if (-not (Test-Path $javaw)) { throw "runtime/bin/javaw.exe 没补齐" }
           Write-Host '启动器与 javaw 均已就位'
+
+      - name: Package EXE
+        shell: pwsh
+        run: gradle :app:packageExe --no-daemon --stacktrace
+
+      - name: Verify EXE produced
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem app/build/compose/binaries/main/exe/*.exe -ErrorAction SilentlyContinue
+          if (-not $files) { throw "未生成 .exe 安装包" }
+          $files | Select-Object Name, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
 
       - name: Smoke test (headless self-check)
         shell: pwsh
