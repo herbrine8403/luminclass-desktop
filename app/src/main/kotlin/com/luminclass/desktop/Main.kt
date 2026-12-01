@@ -31,8 +31,8 @@ import kotlin.system.exitProcess
 /**
  * 入口。
  *
- * 无头模式都把结果写进 `%LOCALAPPDATA%\LuminClass\*.log`：jpackage 产出的是 GUI 子系统
- * 程序，CI 里拿不到 stdout，只能落盘再读文件断言。
+ * 无头模式都把结果写进 `%LOCALAPPDATA%\LuminClassData\*.log`（见 [Paths.data]）：
+ * jpackage 产出的是 GUI 子系统程序，CI 里拿不到 stdout，只能落盘再读文件断言。
  */
 fun main(args: Array<String>) {
     Paths.ensure()

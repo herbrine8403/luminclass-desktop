@@ -78,10 +78,11 @@ object SelfCheck {
         runCatching { Item(name, true, block()) }
             .getOrElse { Item(name, false, it.message ?: it::class.simpleName.orEmpty()) }
 
-    /** 数据目录：Windows 用 %LOCALAPPDATA%，其他平台退回用户目录。 */
-    fun dataDir(): File {
-        val local = System.getenv("LOCALAPPDATA")
-        return if (local != null) File(local, "LuminClass")
-        else File(System.getProperty("user.home"), ".luminclass")
-    }
+    /**
+     * 数据目录。
+     *
+     * 只转发 [Paths.data]，不在这里另拼一份：之前这里硬编码了 `LuminClass`，
+     * 与 Paths 各写各的，改一处就会静默漂移（CI 直接读不到 selfcheck.log）。
+     */
+    fun dataDir(): File = Paths.data
 }
