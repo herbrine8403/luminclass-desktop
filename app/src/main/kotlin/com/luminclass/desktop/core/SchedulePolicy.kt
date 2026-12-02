@@ -25,19 +25,25 @@ internal object SchedulePolicy {
      * @param period 课表/ClassIsland 此刻认定的课，课表外为 null
      * @param currentIndex 正在录的节次
      * @param sttReady 识别器是否就绪（没就绪就别开，否则会录出一堆没有文字的音频）
+     * @param suppressed 这一节老师已经手动结束过，本节内不再自动开
      */
     fun decide(
         active: Boolean,
         manual: Boolean,
         period: Period?,
         currentIndex: Int,
-        sttReady: Boolean
+        sttReady: Boolean,
+        suppressed: Boolean = false
     ): Action = when {
-        // 课表上有课，但还没开录 → 自动开
-        !active && period != null && sttReady ->
+        // 课表上有课，但还没开录 → 自动开。
+        // suppressed 只挡「同一节」：换到下一节时 Engine 会清掉它。
+        !active && period != null && sttReady && !suppressed ->
             Action.Start(period.index, period.subject)
 
-        // 课表上这节课没了：自动开的收掉，手动开的不动
+        // 课表上这节课没了：自动开的收掉，手动开的不动。
+        // 桥接在线时 period 只来自 ClassIsland（课表或 phase），绝不回退固定课表——
+        // 0.2.11 之前这里会拿默认 8 节课兜底，ClassIsland 说下课了、默认课表
+        // 却认为还在上课，于是「下课了还在录」，甚至 Switch 成下一节。
         active && !manual && period == null ->
             Action.Finish("课表上这节课已结束")
 

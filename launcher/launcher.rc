@@ -27,11 +27,11 @@ FILETYPE        0x1L
         {
             VALUE "CompanyName",      "LuminClass"
             VALUE "FileDescription",  "LuminClass Desktop"
-            VALUE "FileVersion",      "0.2.10"
+            VALUE "FileVersion",      "0.2.11"
             VALUE "InternalName",     "LuminClass"
             VALUE "OriginalFilename", "LuminClass.exe"
             VALUE "ProductName",      "LuminClass"
-            VALUE "ProductVersion",   "0.2.10"
+            VALUE "ProductVersion",   "0.2.11"
         }
     }
     BLOCK "VarFileInfo"

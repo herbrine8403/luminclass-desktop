@@ -55,6 +55,7 @@ import com.luminclass.desktop.core.Engine
 import com.luminclass.desktop.model.ModelManager
 import com.luminclass.desktop.session.LessonRecord
 import com.luminclass.desktop.session.LessonState
+import com.luminclass.desktop.session.ScheduleSource
 import com.luminclass.desktop.ui.theme.LuminClassTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -291,6 +292,7 @@ private fun EmptyHint(text: String) {
 @Composable
 private fun LiveCard(engine: Engine, state: Engine.State) {
     var diagPath by remember { mutableStateOf<String?>(null) }
+    var scheduleOpen by remember { mutableStateOf(false) }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(20.dp)) {
             Text(
@@ -327,11 +329,24 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
             InfoRow("版本", "v" + com.luminclass.desktop.core.BuildInfo.VERSION)
             InfoRow("语音时长", "${state.speechSeconds / 60} 分 ${state.speechSeconds % 60} 秒")
             InfoRow(
+                "今日课表",
+                when (state.scheduleSource) {
+                    ScheduleSource.CLASSISLAND -> "${state.todaySchedule.size} 节 · 来自 ClassIsland"
+                    ScheduleSource.PHASE -> "按上下课状态（课表未读到）"
+                    ScheduleSource.CONFIG -> "${state.todaySchedule.size} 节 · 固定课表"
+                    ScheduleSource.NONE -> "未获取"
+                },
+                onClick = if (state.todaySchedule.isNotEmpty()) {
+                    { scheduleOpen = true }
+                } else null
+            )
+            InfoRow("当前节次", state.currentPeriodLabel.ifBlank { "无课" })
+            InfoRow(
                 "ClassIsland",
                 when {
-                    !state.bridgeOnline -> "未连接（用固定课表）"
+                    !state.bridgeOnline -> "未连接"
                     state.bridgePhase == "lesson" -> "已连接 · 上课中"
-                    else -> "已连接 · 当前未上课"
+                    else -> "已连接 · 课间"
                 }
             )
             InfoRow(
@@ -371,12 +386,98 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
             }
         }
+        if (scheduleOpen) ScheduleDialog(state, onClose = { scheduleOpen = false })
+    }
+}
+
+/**
+ * 今日课表。
+ *
+ * 老师最常问的一句是「下一节几点、是不是我的课」。课表拉错或没拉到的时候，
+ * 光看「今日 8 节」这个数字排不了障，所以把每一节的科目和起止都摊开，
+ * 当前这一节高亮——一眼能看出自动开关录有没有按对时间走。
+ */
+@Composable
+private fun ScheduleDialog(state: Engine.State, onClose: () -> Unit) {
+    Dialog(
+        onCloseRequest = onClose,
+        title = "今日课表 · ${LocalDate.now().format(dateFormatter)}",
+        state = rememberDialogState(width = 460.dp, height = 560.dp)
+    ) {
+        LuminClassTheme {
+            Column(Modifier.fillMaxSize().padding(20.dp)) {
+                Text(
+                    when (state.scheduleSource) {
+                        ScheduleSource.CLASSISLAND -> "来自 ClassIsland，每半小时对一次，临时调课能跟上。"
+                        ScheduleSource.PHASE -> "课表没读到，正在按 ClassIsland 的上下课状态开关录音。"
+                        ScheduleSource.CONFIG -> "未连接 ClassIsland，用的是固定课表（config.json 可改）。"
+                        ScheduleSource.NONE -> "还没拿到课表。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (state.scheduleNote.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        state.scheduleNote,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(12.dp))
+
+                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    items(state.todaySchedule) { p ->
+                        val current = p.index == state.activeIndex
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .background(
+                                    if (current) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                    else Color.Transparent,
+                                    RoundedCornerShape(4.dp)
+                                )
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                p.index.toString().padStart(2, '0'),
+                                modifier = Modifier.width(32.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.outline
+                            )
+                            Text(
+                                p.subject,
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                            Text(
+                                "${p.start}–${p.end}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onClose) { Text("关闭") }
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun InfoRow(label: String, value: String) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+private fun InfoRow(label: String, value: String, onClick: (() -> Unit)? = null) {
+    Row(
+        Modifier.fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier)
+            .padding(vertical = 3.dp)
+    ) {
         Text(
             label,
             modifier = Modifier.width(96.dp),
@@ -384,9 +485,9 @@ private fun InfoRow(label: String, value: String) {
             color = MaterialTheme.colorScheme.outline
         )
         Text(
-            value,
+            if (onClick != null) "$value ›" else value,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = if (onClick != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
 }

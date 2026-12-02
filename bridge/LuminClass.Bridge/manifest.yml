@@ -5,4 +5,4 @@ description: 把 ClassIsland 的课堂状态以本机接口提供给 LuminClass 
 entranceAssembly: "LuminClass.Bridge.dll"
 url: https://github.com/herbrine8403/luminclass-desktop
 author: LuminClass
-version: 0.2.0.0
+version: 0.2.1.0

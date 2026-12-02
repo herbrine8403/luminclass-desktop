@@ -22,6 +22,22 @@ data class BridgeState(
 @Serializable
 data class BridgeHealth(val ok: Boolean = false, val version: String = "", val protocol: Int = 0)
 
+@Serializable
+data class BridgeLesson(
+    val index: Int = 0,
+    val subject: String = "",
+    val start: String = "",
+    val end: String = ""
+)
+
+@Serializable
+data class BridgeSchedule(
+    val date: String = "",
+    val lessons: List<BridgeLesson> = emptyList(),
+    /** 读不到时的原因（provider-null、class-plan-missing…），排障用。 */
+    val note: String = ""
+)
+
 /**
  * 与 ClassIsland 插件通信。
  *
@@ -50,6 +66,15 @@ class BridgeClient(private val port: Int = 51823) {
 
     fun state(): BridgeState? = get("/v1/state")
         ?.let { runCatching { json.decodeFromString<BridgeState>(it) }.getOrNull() }
+
+    /**
+     * 今天这一天的课表。
+     *
+     * 超时给到 1.5 秒：插件那边是反射遍历课表对象，比 health/state 慢一个量级，
+     * 用 800 ms 会在课表大的学校上偶发超时，然后被误判成「没有课表」。
+     */
+    fun schedule(): BridgeSchedule? = get("/v1/schedule", 1500)
+        ?.let { runCatching { json.decodeFromString<BridgeSchedule>(it) }.getOrNull() }
 
     fun isOnline(): Boolean = health()?.ok == true
 

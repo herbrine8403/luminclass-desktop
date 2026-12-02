@@ -1,7 +1,10 @@
 package com.luminclass.desktop.core
 
 import com.luminclass.desktop.config.Period
+import com.luminclass.desktop.session.DaySchedule
 import java.io.File
+import java.time.LocalDate
+import java.time.LocalDateTime
 
 /**
  * [SchedulePolicy] 的自测。
@@ -19,6 +22,14 @@ object ScheduleTest {
 
         var pass = true
         fun check(name: String, actual: SchedulePolicy.Action, expected: SchedulePolicy.Action) {
+            val ok = actual == expected
+            if (!ok) pass = false
+            sb.appendLine("${if (ok) "[OK]  " else "[FAIL]"} $name")
+            sb.appendLine("        期望=$expected")
+            if (!ok) sb.appendLine("        实际=$actual")
+        }
+
+        fun expect(name: String, actual: Any?, expected: Any?) {
             val ok = actual == expected
             if (!ok) pass = false
             sb.appendLine("${if (ok) "[OK]  " else "[FAIL]"} $name")
@@ -74,6 +85,56 @@ object ScheduleTest {
                 SchedulePolicy.decide(active = true, manual = true, period = history, currentIndex = 9, sttReady = true),
                 SchedulePolicy.Action.Keep
             )
+
+            // 0.2.11 修的「点结束本节，两秒后又自己开起来」
+            check(
+                "手动结束本节 + 还在同一节 → 不许重开",
+                SchedulePolicy.decide(
+                    active = false, manual = false, period = physics,
+                    currentIndex = -1, sttReady = true, suppressed = true
+                ),
+                SchedulePolicy.Action.Keep
+            )
+
+            check(
+                "换到下一节 + 抑制已解除 → 照常开录",
+                SchedulePolicy.decide(
+                    active = false, manual = false, period = history,
+                    currentIndex = -1, sttReady = true, suppressed = false
+                ),
+                SchedulePolicy.Action.Start(5, "历史")
+            )
+
+            // 桥接说下课了，就不能拿 config 里的固定课表把它续上——
+            // 之前就是这里让「下课了还在录」。
+            check(
+                "桥接说没课 + 自动开的会话 → 必须收",
+                SchedulePolicy.decide(active = true, manual = false, period = null, currentIndex = 4, sttReady = true),
+                SchedulePolicy.Action.Finish("课表上这节课已结束")
+            )
+
+            // ---- DaySchedule 的时间边界（下课的那一刻必须算在课内，2 秒后才收）
+            val today = LocalDate.now().toString()
+            val day = DaySchedule(date = today, lessons = listOf(physics, history))
+            fun at(h: Int, m: Int): LocalDateTime = LocalDateTime.of(2026, 12, 2, h, m)
+
+            expect("提前 2 分钟算已开始", day.current(at(10, 38))?.index, 4)
+            expect("提前 3 分钟还不算", day.current(at(10, 37)), null)
+            expect("下课整点仍算课内", day.current(at(11, 20))?.index, 4)
+            expect("下课 1 分钟后已收", day.current(at(11, 21)), null)
+            expect("下一节", day.next(at(10, 41))?.index, 5)
+            expect("节次标识稳定", day.keyOf(physics), "$today|4|10:40")
+            expect("空课表不做任何判定", DaySchedule(date = today).current(at(10, 45)), null)
+
+            // 桥接契约：插件用 camelCase 序列化，字段名对不上会静默变成空课表
+            val raw = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+                .decodeFromString<com.luminclass.desktop.bridge.BridgeSchedule>(
+                    """{"date":"2026-12-02","note":"","lessons":[""" +
+                        """{"index":1,"subject":"语文","start":"08:00","end":"08:40"},""" +
+                        """{"index":2,"subject":"数学","start":"08:50","end":"09:30"}]}"""
+                )
+            expect("桥接课表 JSON 能解析", raw.lessons.size, 2)
+            expect("桥接课表字段名对齐", raw.lessons[1].subject, "数学")
 
             sb.appendLine("RESULT=${if (pass) "PASS" else "FAIL"}")
             log.writeText(sb.toString())

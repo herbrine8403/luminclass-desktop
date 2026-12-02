@@ -88,21 +88,21 @@ public sealed class BridgeServer : IDisposable
                 {
                     ok = true,
                     plugin = "com.luminclass.bridge",
-                    version = "0.2.0",
+                    version = "0.2.1",
                     protocol = 1
                 }, JsonOptions)),
 
                 "/v1/state" => ("200 OK", JsonSerializer.Serialize(ClassIslandProbe.Read(), JsonOptions)),
 
-                // 课表明细暂不返回：桌面端有兜底课表，状态够驱动开关录
-                "/v1/schedule" => ("200 OK", JsonSerializer.Serialize(new
-                {
-                    date = DateTime.Now.ToString("yyyy-MM-dd"),
-                    lessons = Array.Empty<object>()
-                }, JsonOptions)),
+                // 今天这一天的课表。桌面端启动时拉一次，之后每半小时对一次。
+                "/v1/schedule" => ("200 OK", JsonSerializer.Serialize(ScheduleProbe.Read(), JsonOptions)),
 
                 // 现场排障入口：把发现到的服务、属性、原始值全部吐出来
-                "/v1/dump" => ("200 OK", JsonSerializer.Serialize(ClassIslandProbe.Dump(), JsonOptions)),
+                "/v1/dump" => ("200 OK", JsonSerializer.Serialize(new
+                {
+                    state = ClassIslandProbe.Dump(),
+                    schedule = ScheduleProbe.Read()
+                }, JsonOptions)),
 
                 _ => ("404 Not Found", "{\"error\":\"not found\"}")
             };
