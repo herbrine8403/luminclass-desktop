@@ -582,15 +582,14 @@ jobs:
             - `LuminClassBridge-net8.cipx` / `LuminClassBridge-net10.cipx`：ClassIsland 插件，按宿主运行时选一个
 
             **本版修复**
-            - **图标回来了**：自建启动器补上 PE 图标资源（0.2.1 换成自研启动器时漏了，资源管理器里是个白板）
-            - **「双击没反应」不再无声无息**：javaw 没有控制台，JVM 的异常以前直接消失。
-              现在 stdout/stderr 写入 `%LOCALAPPDATA%\LuminClassData\app.log`，
-              启动失败会弹框并附上日志尾巴；崩溃另写 `fatal.log`
-            - **显卡驱动不兼容时自动降级**：窗口 25 秒内没起来，自动改用软件渲染重试一次
-            - **补齐 runtime 模块**（`java.desktop` 等）：缺模块时界面会直接起不来
-            - **开机自启修正**：以前写进注册表的是 `javaw.exe`（没有主类，等于失效），
-              现在指向启动器 `LuminClass.exe`
-            - **二次双击**：常驻实例一定会被唤回；若老进程不理人，会明确提示而不是继续装死
+            - **课表读不到、一直显示「8 节 · 固定课表」**：插件按 ClassIsland 1.x 的模型猜 2.x，
+              三处全错——服务解析跳过了接口（`Type.IsAbstract` 对接口也返回 true，容器里找的却是
+              实现类）、课表集合是 `ObservableDictionary<Guid, T>`（`foreach` 出来是
+              `KeyValuePair`，当课表读属性全空）、`TimeType` 是 int 而非字符串。
+              现在按真实模型读：取 ClassIsland 当前在用的那份课表，按「第几个上课项」对齐
+              `ClassInfo.Index`，科目名用 `SubjectId` 回档案里查（含时间点默认课程）。
+            - **读不到状态时说明理由**：界面那行会带上 `provider-null` / `class-plan-missing`
+              这类插件判定，下次排障不用再要 dump。
 
             **数据位置**：`%LOCALAPPDATA%\LuminClassData`（与安装目录分开，升级和卸载都不会动课堂录音）
 
