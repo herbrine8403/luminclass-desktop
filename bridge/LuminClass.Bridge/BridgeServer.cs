@@ -88,7 +88,7 @@ public sealed class BridgeServer : IDisposable
                 {
                     ok = true,
                     plugin = "com.luminclass.bridge",
-                    version = "0.2.2",
+                    version = "0.2.3",
                     protocol = 2
                 }, JsonOptions)),
 

@@ -20,6 +20,10 @@ public class Plugin : PluginBase
 
     public override void Initialize(HostBuilderContext context, IServiceCollection services)
     {
+        // 宿主这一份注册表里有 ClassIsland 自己的服务类型（ILessonsService 等），
+        // 留着它，读状态时按 ServiceType 精确取，不必去猜实现类叫什么。
+        ProbeHostedService.HostServices = services;
+
         services.AddHostedService<ProbeHostedService>();
 
         _server = new BridgeServer();

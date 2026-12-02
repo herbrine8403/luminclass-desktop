@@ -1,27 +1,30 @@
-using System.Collections;
-using System.Globalization;
-using System.Reflection;
-
 namespace LuminClass.Bridge;
 
 /// <summary>
 /// 读 ClassIsland 今天这一天的课表。
 ///
-/// 同样是反射：ClassIsland 的课表模型（Profile → ClassPlan → TimeLayout → TimeLayoutItem）
-/// 在 2.1.x 里小版本之间改过属性名，编译期绑定会让插件直接加载失败，
-/// 反射最差也只是返回空课表，桌面端还能靠上下课状态撑着。
+/// 数据来源按可靠度排：
+///   1. <c>ILessonsService.CurrentClassPlan</c>——ClassIsland 此刻真正在用的那份课表，
+///      它自己已经处理过单双周轮换、临时课表，比我们猜准得多；
+///   2. <c>GetClassPlanByDate(DateTime.Now)</c>；
+///   3. <c>IProfileService.Profile</c> 里第一份带课的 ClassPlan。
 ///
-/// 返回的 index 是「今天的第几节正课」（从 1 开始），不是 ClassIsland 里带午休的序号。
-/// 桌面端只拿它做「是不是换节了」的比较，顺序一致就够。
+/// 0.2.2 全部读空的原因有两个，都是「照着 1.x 的模型猜 2.x」：
+///   · <c>ClassPlans</c>/<c>TimeLayouts</c>/<c>Subjects</c> 是
+///     <c>ObservableDictionary&lt;Guid, T&gt;</c>，foreach 出来是 KeyValuePair，
+///     拿它当 ClassPlan 读属性永远是 null；
+///   · <c>ClassInfo</c> 上没有 <c>Name</c>，只有 <c>SubjectId</c>，
+///     科目名要去 <c>Profile.Subjects</c> 里查；
+///   · <c>TimeLayoutItem.TimeType</c> 是 int（0 上课 / 1 课间 / 2 分割线 / 3 行动），
+///     不是 "Class"/"Break" 字符串。
+///
+/// 返回的 index 是「今天的第几节正课」（从 1 开始），与上课项在时间表里的位置一致。
 /// </summary>
 public static class ScheduleProbe
 {
     public sealed record Lesson(int Index, string Subject, string Start, string End);
 
     public sealed record Result(string Date, List<Lesson> Lessons, string Note);
-
-    /// <summary>ProfileService 只解析一次：它是宿主单例，扫描上千个类型找它没必要每半小时做一遍。</summary>
-    private static object? _profileService;
 
     public static Result Read()
     {
@@ -31,220 +34,194 @@ public static class ScheduleProbe
             var sp = ProbeHostedService.Provider;
             if (sp is null) return new(date, new(), "provider-null");
 
-            var profileService = _profileService ??= ResolveService(sp, "ProfileService");
-            if (profileService is null) return new(date, new(), "profile-service-missing");
+            var lessonsSvc = Reflect.Service(sp, "LessonsService");
+            var profileSvc = Reflect.Service(sp, "ProfileService");
+            var profile = Reflect.Prop(profileSvc, "Profile");
 
-            var profile = ReadProp(profileService, "Profile");
-            if (profile is null) return new(date, new(), "profile-null");
+            var plan = Reflect.Prop(lessonsSvc, "CurrentClassPlan")
+                       ?? Reflect.Call(lessonsSvc, "GetClassPlanByDate", DateTime.Now)
+                       ?? PickPlan(profile);
 
-            var plan = PickPlan(profileService, profile);
-            if (plan is null) return new(date, new(), "class-plan-missing");
-
-            var layout = ReadProp(plan, "TimeLayout") ?? FindLayout(profile, plan);
-            if (layout is null) return new(date, new(), "time-layout-missing");
-
-            var items = ToList(ReadProp(layout, "Layouts"));
-            if (items.Count == 0) items = ToList(ReadProp(layout, "Items"));
-            if (items.Count == 0) return new(date, new(), "layout-empty");
-
-            // 科目列表的属性名各版本不一样，逐个试
-            var classes = ToList(ReadProp(plan, "Classes"));
-            if (classes.Count == 0) classes = ToList(ReadProp(plan, "Subjects"));
-            if (classes.Count == 0) classes = ToList(ReadProp(plan, "ClassInfos"));
-
-            // TimeType 读不到时不能把课间当正课：那样课间会占掉一个 classIndex，
-            // 后面所有科目整体错位，生成一张「时间对、科目全错」的课表，
-            // 比读不到更危险——老师不会发现，录音却挂错了科目。
-            var hasType = items.Any(i => (ReadProp(i, "TimeType")?.ToString() ?? "").Length > 0);
-
-            // 两种常见结构：
-            //   A. Classes 与 Layouts 等长，课间项也占一个位置 → 逐项对齐；
-            //   B. Classes 只含正课 → 按非课间项顺序配对。
-            var aligned = classes.Count == items.Count;
-            var lessons = new List<Lesson>();
-            var classIdx = 0;
-            var seq = 0;
-            var skippedNoSubject = 0;
-
-            foreach (var item in items)
+            if (plan is null)
             {
-                var type = (ReadProp(item, "TimeType")?.ToString() ?? "").ToLowerInvariant();
-                var isBreak = type.Contains("break") || type.Contains("rest") || type.Contains("recess");
-
-                string subject;
-                if (aligned)
-                {
-                    subject = classIdx < classes.Count ? SubjectOf(classes[classIdx]) : "";
-                    classIdx++;
-                }
-                else if (!hasType)
-                {
-                    // 没有类型信息且数量不等：只能按位置硬配，超出部分视为空
-                    subject = classIdx < classes.Count ? SubjectOf(classes[classIdx++]) : "";
-                }
-                else
-                {
-                    subject = isBreak ? "" : (classIdx < classes.Count ? SubjectOf(classes[classIdx++]) : "");
-                }
-
-                if (isBreak) continue;
-
-                var start = Clock(ReadProp(item, "StartTime"));
-                var end = Clock(ReadProp(item, "EndTime"));
-                if (start is null || end is null) continue;
-
-                seq++;
-                if (string.IsNullOrWhiteSpace(subject))
-                {
-                    // 时间读到了、科目没读到：保留这一节。间接模式靠起止时间开关录，
-                    // 丢掉它等于整节课不录；科目可以之后再修。
-                    skippedNoSubject++;
-                    subject = "未命名";
-                }
-
-                lessons.Add(new Lesson(seq, subject, start, end));
+                return new(date, new(), lessonsSvc is null ? "lessons-service-missing"
+                    : profileSvc is null ? "profile-service-missing"
+                    : "class-plan-missing");
             }
 
+            // ClassPlan.TimeLayout 是计算属性（按 TimeLayoutId 从档案里找），
+            // 理论上直接有；拿不到再自己找一遍。
+            var layout = Reflect.Prop(plan, "TimeLayout") ?? FindLayout(profile, plan);
+            if (layout is null) return new(date, new(), "time-layout-missing");
+
+            var items = Reflect.Items(Reflect.Prop(layout, "Layouts"));
+            if (items.Count == 0) items = Reflect.Items(Reflect.Prop(layout, "Items"));
+            if (items.Count == 0) return new(date, new(), "layout-empty");
+
+            var subjects = MapSubjects(profile, plan);
+            var byId = SubjectIndex(profile);
+            var lessons = Build(items, subjects, byId, out var unnamed);
+
             var note = lessons.Count == 0
-                ? (skippedNoSubject > 0 ? "lessons-empty:subjects-missing" : "lessons-empty")
-                : "";
+                ? "lessons-empty"
+                : unnamed == lessons.Count ? "subjects-missing" : "";
+
             return new(date, lessons, note);
         }
         catch (Exception ex)
         {
-            return new(date, new(), "error: " + ex.GetType().Name);
+            return new(date, new(), "error:" + ex.GetType().Name);
         }
     }
 
-    /// <summary>当前启用的课表：SelectedClassPlan → IsEnabled → IsActive → 第一份。</summary>
-    private static object? PickPlan(object profileService, object profile)
+    /// <summary>
+    /// 把时间表摊成「第几节 · 科目 · 起止」。
+    ///
+    /// 只认 <c>TimeType == 0</c> 的项，并且用「第几个上课项」去对 <c>ClassInfo.Index</c>——
+    /// ClassIsland 的 Index 本来就是这么定义的（它内部也是
+    /// <c>Layouts.Where(i =&gt; i.TimeType == 0).ToList()[Index]</c>）。
+    /// 以前按「时间表项位置」去对，午休、眼保健操这些课间项一插进来，科目就整体错位。
+    /// </summary>
+    private static List<Lesson> Build(
+        List<object?> items, Dictionary<int, string> subjects, Dictionary<string, string> byId, out int unnamed)
     {
-        var direct = ReadProp(profileService, "SelectedClassPlan")
-                     ?? ReadProp(profileService, "CurrentClassPlan")
-                     ?? ReadProp(profileService, "TodayClassPlan");
-        if (direct is not null) return direct;
+        var lessons = new List<Lesson>();
+        var pos = 0;   // 第几个上课项，对应 ClassInfo.Index
+        var seq = 0;   // 输出编号，从 1 开始
+        unnamed = 0;
 
-        var plans = ToList(ReadProp(profile, "ClassPlans"));
-        foreach (var flag in new[] { "IsEnabled", "IsActive", "IsCurrent" })
+        foreach (var item in items)
         {
-            var hit = plans.FirstOrDefault(p => ReadProp(p, flag) is bool b && b);
-            if (hit is not null) return hit;
-        }
-        // 有多个 plan 时优先挑真的带课的那份：空 plan 在 ClassIsland 里很常见
-        // （新建但没排课的、临时复制的），选中它就会得到一张空课表。
-        var withClasses = plans.FirstOrDefault(p => ToList(ReadProp(p, "Classes")).Count > 0);
-        return withClasses ?? plans.FirstOrDefault();
-    }
+            // 认不出类型时按正课处理：宁可多一节，也不要把课整节丢掉
+            if (Reflect.IsLessonType(item) == false) continue;
 
-    private static object? FindLayout(object profile, object plan)
-    {
-        var layouts = ToList(ReadProp(profile, "TimeLayouts"));
-        var id = ReadProp(plan, "TimeLayoutId")?.ToString();
-        if (!string.IsNullOrEmpty(id))
-        {
-            foreach (var l in layouts)
+            var idx = pos++;
+            var start = Reflect.Clock(Reflect.Prop(item, "StartTime"));
+            var end = Reflect.Clock(Reflect.Prop(item, "EndTime"));
+
+            // 起止读不到的这一项不进结果，但要先占掉 pos，否则后面的科目会往前串
+            if (start is null || end is null) continue;
+
+            seq++;
+            var name = subjects.TryGetValue(idx, out var hit) ? hit : null;
+
+            // 老师经常不逐节指定科目，只在时间表的这个时间点上设默认课程
+            // （DefaultClassId）。ClassIsland 加载课表时会把空的 SubjectId 补上，
+            // 但那是它的内部逻辑，读的时候多留一条路。
+            if (string.IsNullOrWhiteSpace(name))
             {
-                if (ReadProp(l, "Id")?.ToString() == id) return l;
+                var defaultId = Reflect.Prop(item, "DefaultClassId")?.ToString();
+                if (defaultId is not null && byId.TryGetValue(defaultId, out var fromLayout)) name = fromLayout;
             }
+
+            string subject;
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                subject = name!;
+            }
+            else
+            {
+                // 时间读到了、科目没读到：保留这一节。间接模式靠起止时间开关录，
+                // 丢掉它等于整节课不录；科目可以之后再修。
+                unnamed++;
+                subject = "未命名";
+            }
+
+            lessons.Add(new Lesson(seq, subject, start, end));
         }
-        return layouts.FirstOrDefault();
+
+        return lessons;
     }
 
-    private static string SubjectOf(object? classInfo)
+    /// <summary>Profile.Subjects 的 id → 名字，供 ClassInfo 和 DefaultClassId 共用。</summary>
+    private static Dictionary<string, string> SubjectIndex(object? profile)
     {
-        if (classInfo is null) return "";
-        foreach (var name in new[] { "Name", "SubjectName", "Subject", "CourseName", "DisplayName" })
+        var byId = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, subject) in Reflect.Pairs(Reflect.Prop(profile, "Subjects")))
         {
-            var v = ReadProp(classInfo, name);
+            var id = key?.ToString();
+            var name = Reflect.Str(Reflect.Prop(subject, "Name"));
+            if (id is not null && name is not null) byId[id] = name;
+        }
+        return byId;
+    }
+
+    /// <summary>ClassInfo.Index → 科目名。ClassInfo 只有 SubjectId，名字得回档案里查。</summary>
+    private static Dictionary<int, string> MapSubjects(object? profile, object plan)
+    {
+        var byId = SubjectIndex(profile);
+        var map = new Dictionary<int, string>();
+        var classes = Reflect.Items(Reflect.Prop(plan, "Classes"));
+        if (classes.Count == 0) return map;
+
+        // Index 是 [JsonIgnore] 的计算列，正常由 ClassIsland 填好；
+        // 万一全是 0（老版本或没初始化），退回按顺序配。
+        var positional = classes.Count > 1 && classes.All(c => Reflect.Int(Reflect.Prop(c, "Index")) == 0);
+
+        for (var i = 0; i < classes.Count; i++)
+        {
+            var info = classes[i];
+            var idx = positional ? i : Reflect.Int(Reflect.Prop(info, "Index"));
+            if (idx < 0) idx = i;
+
+            var subjectId = Reflect.Prop(info, "SubjectId")?.ToString();
+            var name = subjectId is not null && byId.TryGetValue(subjectId, out var hit) ? hit : null;
+            name ??= SubjectName(info);
+
+            if (!string.IsNullOrWhiteSpace(name)) map[idx] = name!;
+        }
+
+        return map;
+    }
+
+    /// <summary>没有档案时的兜底：个别版本把科目直接挂在 ClassInfo 上。</summary>
+    private static string? SubjectName(object? info)
+    {
+        foreach (var prop in new[] { "Name", "SubjectName", "Subject", "CourseName", "DisplayName" })
+        {
+            var v = Reflect.Prop(info, prop);
             if (v is string s && !string.IsNullOrWhiteSpace(s)) return s.Trim();
+
             if (v is not null && v is not string)
             {
-                var nested = ReadProp(v, "Name") as string;
-                if (!string.IsNullOrWhiteSpace(nested)) return nested.Trim();
-            }
-        }
-        return "";
-    }
-
-    private static string? Clock(object? v) => v switch
-    {
-        null => null,
-        TimeSpan ts => ts.ToString(@"hh\:mm", CultureInfo.InvariantCulture),
-        DateTime dt => dt.ToString("HH:mm", CultureInfo.InvariantCulture),
-        string s when TimeSpan.TryParse(s, out var parsed) => parsed.ToString(@"hh\:mm", CultureInfo.InvariantCulture),
-        string s when s.Length == 5 => s,
-        _ => null
-    };
-
-    private static List<object?> ToList(object? value)
-    {
-        if (value is IEnumerable e && value is not string)
-        {
-            var list = new List<object?>();
-            foreach (var item in e) list.Add(item);
-            return list;
-        }
-        return new List<object?>();
-    }
-
-    private static object? ResolveService(IServiceProvider sp, string keyword)
-    {
-        foreach (var asm in SafeAssemblies())
-        {
-            foreach (var t in SafeTypes(asm))
-            {
-                if (!t.Name.Contains(keyword, StringComparison.Ordinal)) continue;
-                if (t.IsAbstract || t.IsGenericTypeDefinition) continue;
-                try
-                {
-                    var svc = sp.GetService(t);
-                    if (svc is not null) return svc;
-                }
-                catch
-                {
-                    // 不是可解析的服务，继续找
-                }
+                var nested = Reflect.Str(Reflect.Prop(v, "Name"));
+                if (nested is not null) return nested;
             }
         }
         return null;
     }
 
-    private static IEnumerable<Assembly> SafeAssemblies()
+    /// <summary>档案里第一份「启用着、且有课」的课表。</summary>
+    private static object? PickPlan(object? profile)
     {
-        foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+        var plans = Reflect.Items(Reflect.Prop(profile, "ClassPlans"));
+        if (plans.Count == 0) return null;
+
+        foreach (var flag in new[] { "IsActivated", "IsEnabled", "IsActive", "IsCurrent" })
         {
-            var name = asm.GetName().Name ?? "";
-            if (name.StartsWith("ClassIsland", StringComparison.Ordinal)) yield return asm;
+            var hit = plans.FirstOrDefault(p => Reflect.Bool(Reflect.Prop(p, flag)) == true);
+            if (hit is not null) return hit;
         }
+
+        // 空课表在 ClassIsland 里很常见（新建没排课的、临时复制的），
+        // 挑到它就等于没有课表，所以优先选真带课的那份。
+        return plans.FirstOrDefault(p => Reflect.Items(Reflect.Prop(p, "Classes")).Count > 0) ?? plans[0];
     }
 
-    private static IEnumerable<Type> SafeTypes(Assembly asm)
+    private static object? FindLayout(object? profile, object plan)
     {
-        try
-        {
-            return asm.GetTypes();
-        }
-        catch (ReflectionTypeLoadException ex)
-        {
-            return ex.Types.Where(t => t is not null)!;
-        }
-        catch
-        {
-            return Array.Empty<Type>();
-        }
-    }
+        var layouts = Reflect.Items(Reflect.Prop(profile, "TimeLayouts"));
+        if (layouts.Count == 0) return null;
 
-    private static object? ReadProp(object? target, string name)
-    {
-        if (target is null) return null;
-        try
+        var id = Reflect.Prop(plan, "TimeLayoutId")?.ToString();
+        if (!string.IsNullOrWhiteSpace(id))
         {
-            var p = target.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance);
-            return p?.GetValue(target);
+            foreach (var layout in layouts)
+            {
+                if (Reflect.Prop(layout, "Id")?.ToString() == id) return layout;
+            }
         }
-        catch
-        {
-            return null;
-        }
+
+        return layouts[0];
     }
 }

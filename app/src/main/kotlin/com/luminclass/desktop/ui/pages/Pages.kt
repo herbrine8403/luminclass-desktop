@@ -378,8 +378,11 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
                 when {
                     // 插件端口通了、但读不到 ClassIsland 内部状态：这不是「未连接」，
                     // 说成「未连接」会让人去查网络，其实该查的是插件和 CI 的版本搭配。
+                    // 括号里是插件给的判定理由（provider-null / lessons-service-missing…），
+                    // 换机器排障时不用再让对方跑 /v1/dump。
                     !state.bridgeOnline && state.bridgePhase == "unknown" ->
-                        "插件在，但读不到课堂状态"
+                        "插件在，但读不到课堂状态" +
+                            state.bridgePhaseReason.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
                     !state.bridgeOnline -> "未连接"
                     state.activeIndex > 0 -> "已连接 · 第 ${state.activeIndex} 节"
                     else -> "已连接 · 课间"
