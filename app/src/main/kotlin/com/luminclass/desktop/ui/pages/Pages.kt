@@ -309,8 +309,15 @@ private fun EmptyHint(text: String) {
 private fun LiveCard(engine: Engine, state: Engine.State) {
     var diagPath by remember { mutableStateOf<String?>(null) }
     var scheduleOpen by remember { mutableStateOf(false) }
+    val liveScroll = rememberScrollState()
     Card(modifier = Modifier.fillMaxWidth()) {
-        Column(Modifier.padding(20.dp)) {
+        // 卡片内容比屏幕高时（1080p 竖屏、或系统缩放 150%），底部的按钮会被裁掉，
+        // 而且窗口不能整体滚。这里让卡片自己滚，触摸和大屏都能到底。
+        Column(
+            Modifier.padding(20.dp)
+                .verticalScroll(liveScroll)
+                .touchScroll(liveScroll)
+        ) {
             Text(
                 if (state.recording) "正在听" else "空闲",
                 style = MaterialTheme.typography.titleSmall,
