@@ -57,9 +57,15 @@ fun main(args: Array<String>) {
         System.setProperty("sun.java2d.d3d", "false")
     }
 
+    // 这些只是「怎么启动」的开关，不算无头任务，去掉它们后还有参数才是命令行模式。
+    val switches = setOf("--software-render", "--autostart", "--hidden")
+
+    // 开机自启：窗口一次都不许出现，出了事也不弹框——老师开机去倒水了，
+    // 弹出来的框只会挡住下一个用电脑的人。
+    val silentStart = args.any { it == "--autostart" || it == "--hidden" }
+
     // 带其它参数即无头模式：出错只落日志，绝不弹框，否则 CI 会卡在对话框上。
-    // --software-render 是启动器自动加的重试开关，属于交互启动，仍要弹框。
-    val interactive = args.none { it != "--software-render" }
+    val interactive = !silentStart && args.none { it !in switches }
     installCrashHandler(interactive)
 
     Paths.ensure()
@@ -133,13 +139,21 @@ fun main(args: Array<String>) {
             exitProcess(micTest(seconds))
         }
 
-        else -> exitProcess(runGui())
+        else -> exitProcess(runGui(silentStart))
     }
 }
 
-private fun runGui(): Int {
+private fun runGui(silentStart: Boolean = false): Int {
     val instance = SingleInstance.acquire()
     if (!instance.isPrimary) {
+        // 开机自启时发现已经有一个在跑：什么都不做。
+        // 这里绝不能走 requestShow——否则会在开机那一刻把窗口弹出来，
+        // 正好是这次要根除的那个画面。
+        if (silentStart) {
+            bootLog("自启：已有实例在运行，静默退出")
+            markGuiReady()
+            return 0
+        }
         // 已有一个常驻实例：请它把窗口亮出来，自己立刻退出。
         // 对方没应答（旧版本残留、或进程卡死）时要说人话，不能继续装死。
         val ack = runCatching { SingleInstance.requestShow() }.getOrDefault(false)
@@ -151,17 +165,22 @@ private fun runGui(): Int {
     }
 
     val config = runCatching { AppConfig.load() }.getOrElse {
-        reportFatal("读取配置失败", it, interactive = true)
+        reportFatal("读取配置失败", it, interactive = !silentStart)
         return 2
     }
-    if (config.autoStart) runCatching { Startup.setEnabled(true) }
-    bootLog("autostart=${config.autoStart} silent=${config.silent} config=${Paths.config.absolutePath}")
+    // 每次启动都重写一遍：老版本写进注册表的是不带参数的裸 exe 路径，
+    // 光靠升级客户端不会自己变，重写一次开机才会真的静默。
+    runCatching { Startup.apply(config.autoStart) }
+    bootLog("autostart=${config.autoStart} silent=${config.silent} silentStart=$silentStart")
+    bootLog("registry=${Startup.describe()} config=${Paths.config.absolutePath}")
 
     return try {
         application {
             bootLog("application 已进入")
             val engine = remember { Engine(config) }
-            var windowVisible by remember { mutableStateOf(true) }
+            // 开机自启：一帧都不画。之前这里写死 true，注册表里也只有裸 exe 路径，
+            // 结果就是开机后主界面直接怼在屏幕上，谁路过都能看见。
+            var windowVisible by remember { mutableStateOf(!silentStart) }
 
             DisposableEffect(Unit) {
                 // 任何一个子系统（Hub 客户端、麦克风、模型）起不来，都不该让整个界面
@@ -174,6 +193,16 @@ private fun runGui(): Int {
                 onDispose {
                     engine.stop()
                     instance.close()
+                }
+            }
+
+            // 静默启动没有窗口可画，就无从确认「组合期没被吞异常」。
+            // 引擎（麦克风、模型、课表）起来了对自启来说就够了，用它当凭证。
+            LaunchedEffect(Unit) {
+                if (silentStart) {
+                    delay(1500)
+                    markGuiReady()
+                    bootLog("静默启动：引擎已就绪，窗口未显示（双击图标可唤出）")
                 }
             }
 
@@ -223,7 +252,7 @@ private fun runGui(): Int {
     } catch (t: Throwable) {
         // 走到这里说明窗口根本没建起来：写 fatal.log，弹框，让启动器看到非零退出码后
         // 自动换软件渲染重试一次。
-        reportFatal("GUI 启动失败", t, interactive = true)
+        reportFatal("GUI 启动失败", t, interactive = !silentStart)
         2
     }
 }

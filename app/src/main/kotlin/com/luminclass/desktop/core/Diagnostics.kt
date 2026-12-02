@@ -61,6 +61,10 @@ object Diagnostics {
             sb.appendLine("className=${c.className} classId=${c.classId} teacher=${c.teacher}")
             sb.appendLine("silent=${c.silent} autoStart=${c.autoStart} screenshots=${c.screenshots} " +
                 "interval=${c.screenshotIntervalSec}s saveAudio=${c.saveAudio}")
+            // 「开机还是弹界面」十次里有九次是注册表那条命令没带 --autostart，
+            // 现场问一句「注册表里是啥」比猜半天快。
+            sb.appendLine("开机自启=${com.luminclass.desktop.system.Startup.describe()} " +
+                "注册表命令=${com.luminclass.desktop.system.Startup.readValue() ?: "(无)"}")
             sb.appendLine("model=${ModelManager.label(ModelManager.activeDir())} " +
                 "dir=${ModelManager.activeDir()?.absolutePath ?: "未找到"}")
             sb.appendLine("modelUrl=${c.modelUrl}")

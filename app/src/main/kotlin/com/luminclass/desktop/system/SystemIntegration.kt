@@ -8,10 +8,18 @@ import java.nio.file.StandardOpenOption
 
 /**
  * 开机自启：写 HKCU\...\Run，不需要管理员权限。
+ *
+ * 命令行里必须带 [ARG]。0.2.11 之前写的是裸 exe 路径，于是每次开机都
+ * 把主界面推到屏幕中央——老师一进教室就是「程序自己开着」。
+ * 加参数后由 JVM 侧决定窗口初始不可见，把「自启」和「打开」彻底分开。
  */
 object Startup {
     private const val KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"
     private const val NAME = "LuminClass"
+
+    /** 自启标记。启动器认这一条走静默分支，见 launcher/launcher.c 的 guiSwitchOnly()。 */
+    private const val ARG = "--autostart"
+
     private val isWindows = System.getProperty("os.name").lowercase().contains("win")
 
     /**
@@ -35,25 +43,57 @@ object Startup {
         return cmd.ifBlank { "javaw" }
     }
 
-    fun isEnabled(): Boolean {
-        if (!isWindows) return false
+    /** 注册表里那条命令的原文；没配自启时返回 null。 */
+    fun readValue(): String? {
+        if (!isWindows) return null
         val out = runCatching {
             ProcessBuilder("reg", "query", KEY, "/v", NAME)
                 .redirectErrorStream(true).start().inputStream.bufferedReader().readText()
         }.getOrDefault("")
-        return out.contains(NAME, ignoreCase = true)
+        // reg 的输出是系统 ANSI 编码，中文路径读进来会花，但路径不影响判断：
+        // 我们只关心「参数在不在」，不解析路径本身。
+        val line = out.lineSequence().firstOrNull {
+            it.contains(NAME, ignoreCase = true) && it.contains("REG_SZ", ignoreCase = true)
+        } ?: return null
+        return line.substringAfter("REG_SZ", "").trim().ifBlank { null }
     }
+
+    fun isEnabled(): Boolean = readValue() != null
 
     fun setEnabled(enabled: Boolean): Boolean {
         if (!isWindows) return false
         return runCatching {
             val cmd = if (enabled) {
-                listOf("reg", "add", KEY, "/v", NAME, "/t", "REG_SZ", "/d", "\"${exePath()}\"", "/f")
+                listOf("reg", "add", KEY, "/v", NAME, "/t", "REG_SZ", "/d", "\"${exePath()}\" $ARG", "/f")
             } else {
                 listOf("reg", "delete", KEY, "/v", NAME, "/f")
             }
             ProcessBuilder(cmd).redirectErrorStream(true).start().waitFor() == 0
         }.getOrDefault(false)
+    }
+
+    /**
+     * 让注册表和配置对齐。
+     *
+     * 每次启动都调用：老版本留下的「裸路径」这一条只有在这里才会被改写，
+     * 用户升级完客户端、下次开机就静默了，不用手动关一次再开一次。
+     */
+    fun apply(enabled: Boolean): Boolean {
+        if (!isWindows) return false
+        if (!enabled) return setEnabled(false)
+
+        val cur = readValue()
+        if (cur != null && cur.contains(ARG) && cur.contains("LuminClass.exe", ignoreCase = true)) {
+            return true // 已经是对的形式，别再动注册表
+        }
+        return setEnabled(true)
+    }
+
+    /** 给 boot.log 和设置页看的一句话，不解析路径（编码不可靠）。 */
+    fun describe(): String {
+        if (!isWindows) return "非 Windows"
+        val v = readValue() ?: return "未启用"
+        return if (v.contains(ARG)) "已启用 · 静默" else "已启用但缺 $ARG（本次已重写）"
     }
 }
 

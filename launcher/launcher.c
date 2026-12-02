@@ -39,7 +39,67 @@
 #define GUI_TIMEOUT_MS 25000
 #define TAIL_BYTES     2400
 
-static BOOL g_cli = FALSE; /* 带参数启动：无人值守，绝不弹框 */
+static BOOL g_cli = FALSE;       /* 带参任务启动（--diag 等）：无人值守，绝不弹框 */
+static BOOL g_autostart = FALSE; /* 开机自启：界面不显示，失败也不许弹框 */
+
+/* 只改变启动方式、不带任务的开关。
+ *
+ * 0.2.11 之前这里是 `lpCmdLine[0] != 0` 就判 CLI，于是「注册表里多带一个
+ * --autostart」会把启动器整条推进 CLI 分支：attach 到 explorer 的控制台、
+ * 换 java.exe、还要 WaitForSingleObject(INFINITE)——开机后屏幕上多一个黑框，
+ * 后台再挂一个永远不退的启动器。所以先把这类开关摘出来，剩下的才算任务。 */
+static BOOL isGuiSwitch(const wchar_t *tok, int len)
+{
+    static const wchar_t *kSwitches[] = {L"--autostart", L"--hidden", L"--software-render"};
+    int i;
+    for (i = 0; i < 3; i++) {
+        int n = (int)wcslen(kSwitches[i]);
+        if (len == n && wcsncmp(tok, kSwitches[i], (size_t)n) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* 整条命令行是否只由上述开关组成（空命令行也算 GUI 双击启动）。 */
+static BOOL guiSwitchOnly(const wchar_t *line)
+{
+    if (line == NULL)
+        return TRUE;
+    const wchar_t *p = line;
+    while (*p) {
+        while (*p == L' ' || *p == L'\t')
+            p++;
+        if (!*p)
+            break;
+        const wchar_t *start = p;
+        while (*p && *p != L' ' && *p != L'\t')
+            p++;
+        if (!isGuiSwitch(start, (int)(p - start)))
+            return FALSE;
+    }
+    return TRUE;
+}
+
+/* 命令行里是否出现了某个开关（逐 token 精确比对，避免 --autostart-x 被误认）。 */
+static BOOL hasSwitch(const wchar_t *line, const wchar_t *name)
+{
+    if (line == NULL)
+        return FALSE;
+    int want = (int)wcslen(name);
+    const wchar_t *p = line;
+    while (*p) {
+        while (*p == L' ' || *p == L'\t')
+            p++;
+        if (!*p)
+            break;
+        const wchar_t *start = p;
+        while (*p && *p != L' ' && *p != L'\t')
+            p++;
+        if ((int)(p - start) == want && wcsncmp(start, name, (size_t)want) == 0)
+            return TRUE;
+    }
+    return FALSE;
+}
 
 static BOOL fileExists(const wchar_t *path)
 {
@@ -183,7 +243,12 @@ static int fail(const wchar_t *detail, int code, const wchar_t *tail)
         (unsigned)code == 0xC000001Du)
         modelIssue = TRUE;
 
-    if (!g_cli) {
+    if (g_autostart)
+        saveCrashLog();
+
+    /* 自启是「用户不在电脑前」的场景：弹框只会挡住别人的屏幕，
+     * 而且关掉它的动作通常来自下一个路过的人。所以只留证据，不出声音。 */
+    if (!g_cli && !g_autostart) {
         saveCrashLog();
 
         static wchar_t msg[4096];
@@ -349,7 +414,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
     (void)hPrev;
     (void)nShow;
 
-    g_cli = (lpCmdLine != NULL && lpCmdLine[0] != L'\0');
+    /* --hidden 是 --autostart 的同义写法（手动建快捷方式时更直观），
+     * 这里归一成一条往下传，JVM 只管认 --autostart。 */
+    g_autostart = hasSwitch(lpCmdLine, L"--autostart") || hasSwitch(lpCmdLine, L"--hidden");
+    /* 只有 --autostart/--hidden/--software-render 这类开关时仍走 GUI 分支；
+     * 其余参数（--diag、--self-check……）才是真正的命令行任务。 */
+    g_cli = !guiSwitchOnly(lpCmdLine);
 
     wchar_t dir[MAX_PATH_LONG];
     DWORD n = GetModuleFileNameW(NULL, dir, MAX_PATH_LONG);
@@ -437,9 +507,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
     BOOL flag = softwareFlag();
     appendLog(flag ? L"[launcher] 上次用的是软件渲染，本次直接沿用"
                    : L"[launcher] 使用默认渲染器");
+    if (g_autostart)
+        appendLog(L"[launcher] 开机自启模式：窗口不显示，后台直接开录");
+
+    /* 要传给 JVM 的开关。--autostart 决定窗口初始是否可见，
+     * 漏掉的后果就是「开机自动弹出主界面」——这条必须跟着走。 */
+    static wchar_t extra[128];
+    extra[0] = L'\0';
+    if (g_autostart)
+        wcscat(extra, L"--autostart");
+    if (flag) {
+        if (extra[0] != L'\0')
+            wcscat(extra, L" ");
+        wcscat(extra, L"--software-render");
+    }
 
     static wchar_t cmd[CMD_MAX_LEN];
-    buildCmd(cmd, dir, javaw, flag ? L"--software-render" : NULL);
+    buildCmd(cmd, dir, javaw, extra[0] != L'\0' ? extra : NULL);
     appendLog(cmd);
 
     PROCESS_INFORMATION pi;
@@ -500,7 +584,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
 
     HANDLE retryLog = openLog(L"app.log", TRUE);
     static wchar_t retry[CMD_MAX_LEN];
-    buildCmd(retry, dir, javaw, L"--software-render");
+    /* 重试时若把 --autostart 丢了，第二次就会在开机时忽然弹出窗口 */
+    buildCmd(retry, dir, javaw, g_autostart ? L"--autostart --software-render" : L"--software-render");
     appendLog(retry);
 
     PROCESS_INFORMATION pi2;

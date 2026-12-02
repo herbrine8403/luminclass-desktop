@@ -52,6 +52,7 @@ import com.luminclass.desktop.core.BuildInfo
 import com.luminclass.desktop.core.ClassroomExport
 import com.luminclass.desktop.core.Diagnostics
 import com.luminclass.desktop.core.Engine
+import com.luminclass.desktop.system.Startup
 import com.luminclass.desktop.model.ModelManager
 import com.luminclass.desktop.session.LessonRecord
 import com.luminclass.desktop.session.LessonState
@@ -771,7 +772,7 @@ fun SettingsPage(engine: Engine, state: Engine.State) {
                 SettingRow("静默运行", "关窗口不退出，后台继续录；再双击 exe 唤回", cfg.silent) { v ->
                     patch { it.copy(silent = v) }
                 }
-                SettingRow("开机自启", "写入 HKCU\\...\\Run", cfg.autoStart) { v ->
+                SettingRow("开机静默启动", "开机后在后台待着，不显示任何界面；双击图标才唤出", cfg.autoStart) { v ->
                     patch { it.copy(autoStart = v) }
                 }
                 SettingRow("定时截屏", "按 dHash 去重，只保留画面明显变化的帧", cfg.screenshots) { v ->
@@ -801,6 +802,9 @@ fun SettingsPage(engine: Engine, state: Engine.State) {
             Button(onClick = {
                 AppConfig.save(cfg)
                 engine.config = cfg
+                // 自启开关以前只写配置、不碰注册表：关掉之后开机照样自启，
+                // 打开之后要等下一次重启才生效。这里补上真正的落地动作。
+                runCatching { Startup.apply(cfg.autoStart) }
                 saved = true
             }) { Text("保存") }
             Spacer(Modifier.width(12.dp))

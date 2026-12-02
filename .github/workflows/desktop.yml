@@ -307,11 +307,36 @@ jobs:
               $reg = (& reg query 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run' /v LuminClass 2>$null) -join ' '
               Write-Host "run key = $reg"
               if ($reg -notmatch 'LuminClass\.exe') { Add-Problem '开机自启未指向 LuminClass.exe' }
+              # 少了这个参数，开机就会把主界面推到屏幕上——正是老师投诉的那件事
+              if ($reg -notmatch '--autostart') { Add-Problem '开机自启命令缺少 --autostart，开机时会弹出主界面' }
             }
 
             Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue |
               Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 2
+            Start-Sleep -Seconds 3
+
+            # ---- 开机自启必须完全静默 ----
+            # 只查注册表字符串不够：真正决定「看不看得见」的是 JVM 里窗口的初值，
+            # 所以照注册表的样子再跑一次，然后数可见窗口句柄。
+            # MainWindowHandle 对隐藏窗口是 0，这条断言能真的抓住「闪一下」。
+            if ($ready) {
+              # boot.log 留着给失败分析用，别被第二轮覆盖掉
+              if (Test-Path $boot) { Copy-Item $boot (Join-Path $env:TEMP 'boot.gui.log') -Force }
+              if (Test-Path $boot) { Remove-Item $boot -Force -ErrorAction SilentlyContinue }
+              $q = Start-Process -FilePath $exe -ArgumentList '--autostart' -PassThru
+              Start-Sleep -Seconds 40
+              $silentReady = (Test-Path $boot) -and (Select-String -Path $boot -Pattern '静默启动' -Quiet)
+              if (-not $silentReady) { Add-Problem '自启模式 40 秒内没有写出「静默启动：引擎已就绪」' }
+              $shown = @(Get-Process -Name LuminClass, javaw -ErrorAction SilentlyContinue |
+                         Where-Object { $_.MainWindowHandle -ne 0 })
+              if ($shown.Count -gt 0) {
+                Add-Problem "自启模式仍出现了可见窗口：$(($shown | ForEach-Object { $_.ProcessName }) -join ',')"
+              }
+              Write-Host "自启静默：引擎就绪=$silentReady 可见窗口=$($shown.Count)"
+              Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue |
+                Stop-Process -Force -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 2
+            }
 
             # javaw 没有控制台，Java 层的堆栈会被吞掉。用带控制台的 java.exe
             # 再跑一次，拿到 stderr——这是唯一能看到真实报错的途径。

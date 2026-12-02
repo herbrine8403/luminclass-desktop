@@ -14,7 +14,7 @@
 ; 产物：dist\LuminClass-<版本>-setup.exe
 
 #define AppName        "LuminClass"
-#define AppVersion     "0.2.11"
+#define AppVersion     "0.2.12"
 #define AppPublisher   "LuminClass"
 #define AppExe         "LuminClass.exe"
 #define SourceDir      "..\app\build\compose\binaries\main\app\LuminClass"
@@ -72,6 +72,12 @@ Type: files; Name: "{app}\LuminClass.cfg"
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppExe}"; Tasks: desktopicon
+
+[Registry]
+; 卸载要把自启项一起删掉，否则开机时 Windows 找不到 exe，
+; 会在登录后弹一句「找不到 LuminClass」，看着像中毒。
+; 这里只声明「卸载时删除」，值的写入由客户端按配置自己做（见 Startup.apply）。
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "LuminClass"; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "运行 {#AppName}"; Flags: nowait postinstall skipifsilent
