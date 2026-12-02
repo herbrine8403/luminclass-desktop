@@ -15,7 +15,7 @@
         <EnableDynamicLoading>true</EnableDynamicLoading>
         <AssemblyName>LuminClass.Bridge</AssemblyName>
         <RootNamespace>LuminClass.Bridge</RootNamespace>
-        <Version>0.2.1</Version>
+        <Version>0.2.2</Version>
     </PropertyGroup>
 
     <!-- 版本与目标框架绑定：2.1.0.1 是 2.1.0.x 线最后一个 .NET 8 版本，

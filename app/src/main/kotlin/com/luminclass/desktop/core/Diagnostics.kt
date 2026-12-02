@@ -50,7 +50,7 @@ object Diagnostics {
 
         sb.appendLine("---- ClassIsland ----")
         val cfg = runCatching { AppConfig.load() }.getOrNull()
-        sb.appendLine("bridgePort=${cfg?.bridgePort ?: "?"}")
+        sb.appendLine("bridgePort=${cfg?.bridgePort ?: "?"} mode=${cfg?.bridgeMode ?: "?"}")
         sb.appendLine("health=${runCatching { BridgeClient(cfg?.bridgePort ?: 51823).health() }.getOrNull()}")
         sb.appendLine("state=${runCatching { BridgeClient(cfg?.bridgePort ?: 51823).state() }.getOrNull()}")
         sb.appendLine("dump=${runCatching { BridgeClient(cfg?.bridgePort ?: 51823).dump() }.getOrNull()?.take(1200)}")
@@ -60,7 +60,7 @@ object Diagnostics {
         cfg?.let { c ->
             sb.appendLine("className=${c.className} classId=${c.classId} teacher=${c.teacher}")
             sb.appendLine("silent=${c.silent} autoStart=${c.autoStart} screenshots=${c.screenshots} " +
-                "interval=${c.screenshotIntervalSec}s saveAudio=${c.saveAudio}")
+                "interval=${c.screenshotIntervalSec}s saveAudio=${c.saveAudio} mode=${c.bridgeMode}")
             // 「开机还是弹界面」十次里有九次是注册表那条命令没带 --autostart，
             // 现场问一句「注册表里是啥」比猜半天快。
             sb.appendLine("开机自启=${com.luminclass.desktop.system.Startup.describe()} " +

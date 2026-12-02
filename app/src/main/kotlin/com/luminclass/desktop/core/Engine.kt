@@ -3,7 +3,9 @@ package com.luminclass.desktop.core
 import com.luminclass.desktop.ai.AgnesClient
 import com.luminclass.desktop.bridge.BridgeClient
 import com.luminclass.desktop.bridge.BridgeSchedule
+import com.luminclass.desktop.bridge.BridgeState
 import com.luminclass.desktop.config.AppConfig
+import com.luminclass.desktop.config.BridgeMode
 import com.luminclass.desktop.config.Period
 import com.luminclass.desktop.model.ModelManager
 import com.luminclass.desktop.net.HubClient
@@ -48,6 +50,14 @@ class Engine(@Volatile var config: AppConfig) {
         val bridgeOnline: Boolean = false,
         /** ClassIsland 自报的状态：lesson=上课中，其它=没在上课。 */
         val bridgePhase: String = "",
+        /** 插件状态变更序号；直接模式靠它判断「这是一次新通知」。 */
+        val bridgeRevision: Long = 0,
+        /** 插件是凭什么判出 phase 的，排障用。 */
+        val bridgePhaseReason: String = "",
+        /** 当前对接模式。 */
+        val bridgeMode: BridgeMode = BridgeMode.INDIRECT,
+        /** 课表最近一次成功同步的时刻（间接模式）。 */
+        val scheduleSyncedAt: String = "",
         /** 今天这一天的课表；界面只读，不自己算。 */
         val todaySchedule: List<Period> = emptyList(),
         /** 课表来源：CLASSISLAND / PHASE / CONFIG / NONE。 */
@@ -104,11 +114,32 @@ class Engine(@Volatile var config: AppConfig) {
     /** 课表读不到时，用 ClassIsland 的 phase 实时拼出来的「当前节」。 */
     private var phasePeriod: Period? = null
 
+    /** 最近一次问到的插件状态；直接模式用它做「上课/下课」判定。 */
+    private var lastBridgeState: BridgeState? = null
+
+    /** 直接模式下 ClassIsland 通知的当前这一节，只用于界面显示和手动开录的编号。 */
+    private var directPeriod: Period? = null
+
+    /** 直接模式：这一轮上课周期里见过 lesson 没有。没见过就不认「下课」通知。 */
+    private var directSawLesson = false
+
+    /** 直接模式下识别器没就绪时的重试节流。 */
+    private var lastDirectStartTry = 0L
+
+    /** 课表最近一次成功同步的时刻，界面上给老师一个「数据新不新」的凭据。 */
+    private var scheduleSyncedAt = ""
+
     /** 「老师已经手动结束过这一节」的标记；换节自动失效。 */
     private var suppressedKey = ""
     private var activePeriodKey = ""
 
-    /** 今天是否已经尝试过拉课表；跨天重置。 */
+    /**
+     * 今天是否已经尝试过拉课表；跨天重置。
+     *
+     * [scheduleDirty] 是「刚刚可能调过课」的提示：ClassIsland 的 phase 或 revision
+     * 变了就置起来，下一次同步最早 1 分钟后就能拿到新表，而不用干等 5 分钟。
+     * 它只是加速，不是主节拍——主节拍永远是 5 分钟。
+     */
     private var scheduleDay: LocalDate? = null
     private var lastScheduleTry = 0L
     private var scheduleDirty = true
@@ -127,9 +158,11 @@ class Engine(@Volatile var config: AppConfig) {
         appendLine("mic=${st.micName.ifBlank { "-" }} lastError=${session?.lastError ?: "-"}")
         appendLine("speechMs=${session?.record?.speechMs ?: 0} segments=${session?.record?.segments?.size ?: 0} " +
             "dropped=${session?.droppedFrames ?: 0}")
-        appendLine("bridgeOnline=${st.bridgeOnline} phase=${st.bridgePhase}")
+        appendLine("bridgeOnline=${st.bridgeOnline} phase=${st.bridgePhase} reason=${st.bridgePhaseReason} " +
+            "revision=${st.bridgeRevision} mode=${st.bridgeMode}")
         appendLine("schedule=${daySchedule.source} periods=${daySchedule.lessons.size} " +
-            "current=${resolvePeriod(LocalDateTime.now())?.let { "${it.index}/${it.subject}" } ?: "-"} " +
+            "syncedAt=$scheduleSyncedAt " +
+            "current=${indirectPeriod(LocalDateTime.now())?.let { "${it.index}/${it.subject}" } ?: "-"} " +
             "suppressed=$suppressedKey")
         appendLine("message=${st.message ?: "-"}")
     }
@@ -137,7 +170,7 @@ class Engine(@Volatile var config: AppConfig) {
     fun start() {
         if (!running.compareAndSet(false, true)) return
         Paths.ensure()
-        Paths.log("engine", "启动 v${BuildInfo.VERSION}")
+        Paths.log("engine", "启动 v${BuildInfo.VERSION} mode=${config.bridgeMode}")
         SessionStore.markInterrupted()
         recoverFromLastCrash()
         loadScheduleCache()
@@ -224,16 +257,37 @@ class Engine(@Volatile var config: AppConfig) {
         val now = LocalDateTime.now()
         val today = LocalDate.now().toString()
 
-        // 桥接每 15 秒问一次；不可用就当它不存在
-        if (System.currentTimeMillis() - lastBridgePoll > 15_000) {
+        // 直接模式要跟上课铃，2 秒问一次；间接模式只是确认对面还活着，15 秒够。
+        val pollGap = if (config.bridgeMode == BridgeMode.DIRECT) 2_000L else 15_000L
+        if (System.currentTimeMillis() - lastBridgePoll > pollGap) {
             lastBridgePoll = System.currentTimeMillis()
             pollBridge()
         }
 
-        // 课表每天拉一次、跨天自动换；ClassIsland 中途调课也能在半小时内跟上
+        when (config.bridgeMode) {
+            BridgeMode.INDIRECT -> tickIndirect(now)
+            BridgeMode.DIRECT -> tickDirect(now)
+        }
+
+        // 课后处理：摘要 + 上传
+        processQueue(today)
+        publishState(now)
+    }
+
+    // ---------------------------------------------------------------- 间接模式
+
+    /**
+     * 间接模式：按本地那份课表过日子。
+     *
+     * 课表每 5 分钟同步一次（见 [refreshSchedule]），同步下来就落盘。之后开录、停录、
+     * 换节、总结全部只认这份课表，**不再看 ClassIsland 的实时状态**——
+     * 0.2.12 之前两边混着用，插件读不到科目就说「课间」，课表明明还在这节课上，
+     * 界面就自相矛盾了。现在责任单一：课表说了算，插件只负责提供课表。
+     */
+    private fun tickIndirect(now: LocalDateTime) {
         refreshSchedule(now)
 
-        val period = resolvePeriod(now)
+        val period = indirectPeriod(now)
         val periodKey = period?.let { daySchedule.keyOf(it) }.orEmpty()
 
         // 换到别的节次就解除「老师手动结束过」的抑制；同一节内一直有效，
@@ -252,6 +306,117 @@ class Engine(@Volatile var config: AppConfig) {
             sttReady = stt != null,
             suppressed = suppressed
         )
+        handleAction(action, periodKey, now, suppressed)
+    }
+
+    /**
+     * 此刻该按哪一节算（间接模式）。
+     *
+     * 顺序：今天的 ClassIsland 课表 → 今天的缓存 → 桥接的实时状态（课表实在读不到时）
+     * → 固定课表（完全没有 ClassIsland 时）。
+     *
+     * 缓存和课表是同一份数据类型，所以「ClassIsland 中途退出」不会让录制中断：
+     * 只要今天抄下来过，就照它走完这一天。
+     */
+    private fun indirectPeriod(now: LocalDateTime): Period? {
+        val today = now.toLocalDate()
+        if (daySchedule.lessons.isNotEmpty() && daySchedule.validOn(today)) {
+            return daySchedule.current(now)
+        }
+        if (state.bridgeOnline) {
+            // 连上了却读不到课表：退到 phase，至少这节课能录。
+            // 界面上会明确标成「课表未读到 · 按上下课状态」，不再冒充真实课表。
+            return phasePeriod
+        }
+        return LessonClock.current(config, now)
+    }
+
+    // ---------------------------------------------------------------- 直接模式
+
+    /**
+     * 直接模式：ClassIsland 说什么就是什么。
+     *
+     * 插件说「第 3 节 数学，09:50–10:30 开始」，这里立刻开录；
+     * 说「下课」，立刻收尾并进总结队列。本地不存课表、不推算时间。
+     *
+     * 三条保守规则，都是为了避免「把正在上的课弄断」：
+     * 1. ClassIsland 断开或状态读不到（unknown）时**不动**当前会话——宁可多录；
+     * 2. 只有真的见过 lesson 再变 break，才算「下课」，避免启动时 phase 本来就是
+     *    break，把老师刚手动开的课秒停；
+     * 3. 老师手动结束过的这一节，在收到下一次上课通知前不再自动开。
+     */
+    private fun tickDirect(now: LocalDateTime) {
+        val st = lastBridgeState
+        val phase = st?.phase
+
+        // 反射读不到节次时别硬编成 1：正在录第 3 节时会被误判成「换到第 1 节」。
+        val idx = when {
+            st == null -> currentPeriodIndex
+            st.lessonIndex > 0 -> st.lessonIndex
+            currentPeriodIndex > 0 -> currentPeriodIndex
+            else -> 1
+        }
+        val subject = st?.subject?.takeIf { it.isNotBlank() } ?: "第 $idx 节"
+
+        val key = if (phase == "lesson") {
+            "direct|${now.toLocalDate()}|$idx|${st?.lessonStart.orEmpty()}"
+        } else ""
+        if (suppressedKey.isNotEmpty() && key != suppressedKey) {
+            Paths.log("schedule", "直接模式换节，解除手动结束抑制（$suppressedKey）")
+            suppressedKey = ""
+        }
+        val suppressed = key.isNotEmpty() && suppressedKey == key
+
+        directPeriod = if (phase == "lesson" && st != null) {
+            Period(
+                index = idx,
+                // 插件给了真实起止就用它；读不到才用「现在起 45 分钟」占位
+                start = st.lessonStart?.takeIf { isClock(it) } ?: now.format(timeFmt),
+                end = st.lessonEnd?.takeIf { isClock(it) } ?: now.plusMinutes(45).format(timeFmt),
+                subject = subject
+            )
+        } else null
+
+        val action = DirectPolicy.decide(
+            phase = phase,
+            index = idx,
+            active = session != null,
+            currentIndex = currentPeriodIndex,
+            sttReady = stt != null,
+            suppressed = suppressed,
+            sawLesson = directSawLesson
+        )
+
+        when (action) {
+            is SchedulePolicy.Action.Start -> startLesson(idx, subject, key)
+            is SchedulePolicy.Action.Switch -> {
+                finishLesson("ClassIsland 切到第 $idx 节 $subject（${now.format(timeFmt)}）", notify = false)
+                startLesson(idx, subject, key)
+            }
+            is SchedulePolicy.Action.Finish ->
+                finishLesson("${action.reason}（${now.format(timeFmt)}）", notify = true)
+            SchedulePolicy.Action.Keep -> {
+                // 上课通知来了但识别器还没好：30 秒后再试，别在 2 秒一轮里刷屏
+                if (phase == "lesson" && session == null && stt == null &&
+                    System.currentTimeMillis() - lastDirectStartTry > 30_000
+                ) {
+                    lastDirectStartTry = System.currentTimeMillis()
+                    Paths.log("direct", "ClassIsland 通知上课（第 $idx 节 $subject），识别器未就绪，30 秒后重试")
+                }
+            }
+        }
+
+        // 只有见过 lesson 才认「下课」；phase 一旦离开 lesson，这一轮就结束了
+        if (phase == "lesson") directSawLesson = true else directSawLesson = false
+    }
+
+    /** 两种模式共用的动作执行：日志、心跳、换节串起来。 */
+    private fun handleAction(
+        action: SchedulePolicy.Action,
+        periodKey: String,
+        now: LocalDateTime,
+        suppressed: Boolean
+    ) {
         when (action) {
             is SchedulePolicy.Action.Start -> startLesson(action.index, action.subject, periodKey)
             is SchedulePolicy.Action.Finish ->
@@ -265,13 +430,13 @@ class Engine(@Volatile var config: AppConfig) {
             }
             SchedulePolicy.Action.Keep -> {
                 // 每 30 秒留一行心跳。现场「录着录着停了」时，这行能证明
-                // tick 还在跑、会话还在、麦克风名字是什么，而不是只能靠猜。
+                // tick 还在跑、会话还在、课表是哪来的，而不是只能靠猜。
                 if (System.currentTimeMillis() - lastTickLog > 30_000) {
                     lastTickLog = System.currentTimeMillis()
                     Paths.log(
                         "tick",
-                        "recording=${session != null} manual=$manualSession " +
-                            "period=${period?.let { "${it.index}/${it.subject}" } ?: "-"} " +
+                        "mode=${config.bridgeMode} recording=${session != null} manual=$manualSession " +
+                            "period=${directPeriod?.let { "${it.index}/${it.subject}" } ?: "-"} " +
                             "schedule=${daySchedule.source}/${daySchedule.lessons.size} " +
                             "speech=${(session?.record?.speechMs ?: 0) / 1000}s mic=${session?.micName ?: "-"}"
                     )
@@ -281,16 +446,20 @@ class Engine(@Volatile var config: AppConfig) {
         if (action !is SchedulePolicy.Action.Keep) {
             Paths.log(
                 "tick",
-                "决策=$action session=${session != null} manual=$manualSession " +
-                    "period=${period?.let { "${it.index}/${it.subject} ${it.start}-${it.end}" } ?: "-"} " +
+                "mode=${config.bridgeMode} 决策=$action session=${session != null} manual=$manualSession " +
                     "schedule=${daySchedule.source}/${daySchedule.lessons.size} " +
                     "index=$currentPeriodIndex suppressed=$suppressed"
             )
         }
+    }
 
-        // 课后处理：摘要 + 上传
-        processQueue(today)
-
+    /** 把内部状态摊给界面。只在这里读时钟，保证同一次 tick 里所有字段是同一时刻的。 */
+    private fun publishState(now: LocalDateTime) {
+        val period = when (config.bridgeMode) {
+            BridgeMode.INDIRECT -> indirectPeriod(now)
+            BridgeMode.DIRECT -> directPeriod
+        }
+        val direct = config.bridgeMode == BridgeMode.DIRECT
         update {
             it.copy(
                 recording = session != null,
@@ -300,40 +469,30 @@ class Engine(@Volatile var config: AppConfig) {
                 currentPeriodLabel = period?.let { p -> "第 ${p.index} 节 ${p.subject} ${p.start}–${p.end}" }
                     .orEmpty(),
                 activeIndex = period?.index ?: -1,
-                todaySchedule = daySchedule.lessons,
-                scheduleSource = daySchedule.source,
-                scheduleNote = daySchedule.note
+                todaySchedule = if (direct) emptyList() else daySchedule.lessons,
+                scheduleSource = if (direct) ScheduleSource.DIRECT else daySchedule.source,
+                scheduleNote = if (direct) "直接模式：按 ClassIsland 实时通知开关，不保存课表" else daySchedule.note,
+                bridgeMode = config.bridgeMode,
+                scheduleSyncedAt = scheduleSyncedAt
             )
         }
-    }
-
-    /**
-     * 此刻该按哪一节算。
-     *
-     * 优先级：ClassIsland 今日课表 > ClassIsland 上下课状态 > 固定课表。
-     * 桥接在线时**绝不**回退固定课表——那份 8 节课的默认表与现实作息对不上，
-     * 下课了它还以为在「上课」，录音就停不下来。
-     */
-    private fun resolvePeriod(now: LocalDateTime): Period? {
-        if (daySchedule.source == ScheduleSource.CLASSISLAND && daySchedule.validOn(now.toLocalDate())) {
-            return daySchedule.current(now)
-        }
-        if (state.bridgeOnline) return phasePeriod
-        return LessonClock.current(config, now)
     }
 
     private fun pollBridge() {
         val now = LocalDateTime.now()
         val st = runCatching { bridge.state() }.getOrNull()
-        val online = st != null
+        val online = st != null && st.phase != "unknown"
 
         if (!online) {
             // ClassIsland 退出/重启：phase 没了，但今日课表缓存还在，照样按点上下课
             phasePeriod = null
+            lastBridgeState = st?.takeIf { it.phase == "unknown" }
             if (state.bridgeOnline) scheduleDirty = true
+        } else {
+            lastBridgeState = st
         }
 
-        if (st != null && st.phase == "lesson" && !st.subject.isNullOrBlank()) {
+        if (st != null && st.phase == "lesson") {
             // 反射读不到节次时别硬编成 1：正在录第 3 节时会被误判成「换到第 1 节」
             val idx = when {
                 st.lessonIndex > 0 -> st.lessonIndex
@@ -345,16 +504,24 @@ class Engine(@Volatile var config: AppConfig) {
                 // 插件给了真实起止就用它；读不到才用「现在起 45 分钟」占位
                 start = st.lessonStart?.takeIf { isClock(it) } ?: now.format(timeFmt),
                 end = st.lessonEnd?.takeIf { isClock(it) } ?: now.plusMinutes(45).format(timeFmt),
-                subject = st.subject!!
+                subject = st.subject?.takeIf { it.isNotBlank() } ?: "第 $idx 节"
             )
         } else {
             phasePeriod = null
         }
 
-        // phase 变了（上课/下课/换节）说明课表可能被调过，下一轮去重拉
+        // phase/revision 变了（上课/下课/换节）说明课表可能被调过，下一轮去重拉
         if ((st?.phase ?: "") != state.bridgePhase) scheduleDirty = true
+        if (st != null && st.revision > 0 && st.revision != state.bridgeRevision) scheduleDirty = true
 
-        update { it.copy(bridgeOnline = online, bridgePhase = st?.phase ?: "") }
+        update {
+            it.copy(
+                bridgeOnline = online,
+                bridgePhase = st?.phase ?: "",
+                bridgeRevision = st?.revision ?: 0,
+                bridgePhaseReason = st?.phaseReason.orEmpty()
+            )
+        }
     }
 
     private fun isClock(s: String): Boolean =
@@ -378,11 +545,14 @@ class Engine(@Volatile var config: AppConfig) {
     }
 
     /**
-     * 拉今天这一天的课表。
+     * 同步今天这一天的课表（间接模式）。
      *
-     * - 拿到 ClassIsland 课表后每 30 分钟刷新一次（临时调课能跟上），
-     * - 没拿到就每 5 分钟重试（插件刚起、ClassIsland 正在切课表），
-     * - 跨天清空重来，不让昨天的课表把今天第一节录错。
+     * 固定 5 分钟一次，不看 phase、不因「刚下课」临时加塞：课表是排课数据，
+     * 它变的时候一定是有人在 ClassIsland 里改过，5 分钟的延迟足够，而且可预期。
+     *
+     * 拉到之后先跟本地这份比对：**完全相同就跳过**，不写盘、不换对象。
+     * 不比对的话，每 5 分钟都会重写一次 JSON、重算一次课表，日志也会被
+     * 「已获取今日课表」刷满，真出问题时反而看不出哪次是真的变了。
      */
     private fun refreshSchedule(now: LocalDateTime, force: Boolean = false) {
         val today = now.toLocalDate()
@@ -393,16 +563,19 @@ class Engine(@Volatile var config: AppConfig) {
             daySchedule = DaySchedule(date = today.toString())
             scheduleDirty = true
             lastScheduleTry = 0
+            scheduleSyncedAt = ""
             val cached = DayScheduleStore.load(today)
             if (cached != null) applySchedule(cached)
-            update { it.copy(todaySchedule = daySchedule.lessons, scheduleSource = daySchedule.source) }
             Paths.log("schedule", "跨天，课表重置；缓存=${cached?.describe() ?: "无"}")
         }
 
+        // 直接模式不存课表：ClassIsland 通知一节录一节
+        if (config.bridgeMode == BridgeMode.DIRECT) return
+
         if (!state.bridgeOnline) {
-            // 今天已经从 ClassIsland 拿到过课表：它只是暂时没起来（开机自启时常见），
+            // 今天已经从 ClassIsland 拿到过课表（含缓存）：它只是暂时没起来，
             // 继续按那份课表走，别降级成固定课表把节次和科目弄错。
-            if (daySchedule.source == ScheduleSource.CLASSISLAND && daySchedule.validOn(today)) return
+            if (daySchedule.lessons.isNotEmpty() && daySchedule.validOn(today)) return
 
             // 完全没有 ClassIsland：用固定课表，界面也要说清楚
             if (daySchedule.source != ScheduleSource.CONFIG) {
@@ -418,10 +591,10 @@ class Engine(@Volatile var config: AppConfig) {
             return
         }
 
-        val interval = if (daySchedule.source == ScheduleSource.CLASSISLAND) 30 * 60_000L else 5 * 60_000L
-        if (!force && !scheduleDirty && System.currentTimeMillis() - lastScheduleTry < interval) return
-        if (!force && System.currentTimeMillis() - lastScheduleTry < 30_000) return
-        lastScheduleTry = System.currentTimeMillis()
+        val nowMs = System.currentTimeMillis()
+        val interval = if (scheduleDirty) 60_000L else SYNC_INTERVAL_MS
+        if (!force && nowMs - lastScheduleTry < interval) return
+        lastScheduleTry = nowMs
 
         val raw = runCatching { bridge.schedule() }.getOrNull()
         if (raw == null) {
@@ -436,10 +609,18 @@ class Engine(@Volatile var config: AppConfig) {
             return
         }
 
+        if (daySchedule.source == ScheduleSource.CLASSISLAND && daySchedule.sameLessons(converted)) {
+            scheduleSyncedAt = now.format(timeFmt)
+            Paths.log("schedule", "课表无变化（${converted.lessons.size} 节），跳过覆盖")
+            scheduleDirty = false
+            return
+        }
+
         applySchedule(converted)
         DayScheduleStore.save(converted)
+        scheduleSyncedAt = now.format(timeFmt)
         scheduleDirty = false
-        Paths.log("schedule", "已获取今日课表：${converted.describe()}")
+        Paths.log("schedule", "课表已同步并落盘：${converted.describe()}")
     }
 
     /** 桥接在、课表读不到：退回 phase 驱动，并在界面上说清楚原因。 */
@@ -788,7 +969,7 @@ class Engine(@Volatile var config: AppConfig) {
         }
     }
 
-    /** 手动立即开始/结束（现场调试用，正常流程靠课表驱动）。 */
+    /** 手动立即开始/结束（现场调试用，正常流程靠课表或 ClassIsland 驱动）。 */
     fun startNow() {
         Paths.log("ui", "点击立即开录（当前 session=${session != null} manual=$manualSession stt=${stt != null}）")
         if (session != null) return
@@ -796,15 +977,23 @@ class Engine(@Volatile var config: AppConfig) {
             update { it.copy(message = "识别器还没就绪，等模型加载完再开录") }
             return
         }
-        val current = resolvePeriod(LocalDateTime.now())
+        val current = periodForManualStart()
         // 课表外的「临时课堂」也要有唯一编号，否则同一天开两次会撞 id，
         // 后一次直接把前一次的记录覆盖掉。
         val index = current?.index
             ?: (((state.today.maxOfOrNull { it.index } ?: 0) + 1).coerceAtLeast(1))
-        manualSession = current == null
+        // 直接模式下「当前节」是 ClassIsland 通知的，手动开录不该复用它的编号：
+        // 否则下课通知会把这条临时录音当成「那一节」结束掉。
+        manualSession = current == null || config.bridgeMode == BridgeMode.DIRECT
         startLesson(index, current?.subject ?: "临时课堂",
             current?.let { daySchedule.keyOf(it) } ?: "")
         if (session == null) manualSession = false
+    }
+
+    /** 手动开录时按当前模式取「此刻是哪一节」。 */
+    private fun periodForManualStart(): Period? = when (config.bridgeMode) {
+        BridgeMode.INDIRECT -> indirectPeriod(LocalDateTime.now())
+        BridgeMode.DIRECT -> null
     }
 
     fun stopNow() {
@@ -821,5 +1010,10 @@ class Engine(@Volatile var config: AppConfig) {
 
     private fun update(block: (State) -> State) {
         synchronized(this) { state = block(state) }
+    }
+
+    private companion object {
+        /** 间接模式的课表同步节拍：5 分钟。 */
+        const val SYNC_INTERVAL_MS = 5 * 60_000L
     }
 }

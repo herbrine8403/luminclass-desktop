@@ -19,6 +19,9 @@ enum class ScheduleSource {
     /** 桥接连上了但课表读不到，只能跟着 phase 判断上下课。 */
     PHASE,
 
+    /** 直接模式：ClassIsland 通知一节，就录一节，本地没有课表。 */
+    DIRECT,
+
     /** 没有 ClassIsland，用 config.json 里的固定课表。 */
     CONFIG
 }
@@ -44,6 +47,21 @@ data class DaySchedule(
     val note: String = ""
 ) {
     fun validOn(day: LocalDate): Boolean = date == day.toString() && lessons.isNotEmpty()
+
+    /**
+     * 和另一份课表是不是「同一份」。
+     *
+     * 只比真正影响录制的三样：节次、科目、起止时间。序号和拉取时刻不参与比较——
+     * 每次拉取都会换个 fetchedAt，比进去就永远「不相同」，等于每 5 分钟都白写一次盘。
+     * 也不能只看数量：调过课的两份课表长度一样、内容不同，恰恰是最该覆盖的情况。
+     */
+    fun sameLessons(other: DaySchedule): Boolean {
+        if (date != other.date) return false
+        if (lessons.size != other.lessons.size) return false
+        return lessons.zip(other.lessons).all { (a, b) ->
+            a.index == b.index && a.subject == b.subject && a.start == b.start && a.end == b.end
+        }
+    }
 
     /**
      * 此刻正在上的那一节。

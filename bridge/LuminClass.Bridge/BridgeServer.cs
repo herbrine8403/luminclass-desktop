@@ -88,13 +88,13 @@ public sealed class BridgeServer : IDisposable
                 {
                     ok = true,
                     plugin = "com.luminclass.bridge",
-                    version = "0.2.1",
-                    protocol = 1
+                    version = "0.2.2",
+                    protocol = 2
                 }, JsonOptions)),
 
                 "/v1/state" => ("200 OK", JsonSerializer.Serialize(ClassIslandProbe.Read(), JsonOptions)),
 
-                // 今天这一天的课表。桌面端启动时拉一次，之后每半小时对一次。
+                // 今天这一天的课表。间接模式每 5 分钟对一次，内容没变就不落盘。
                 "/v1/schedule" => ("200 OK", JsonSerializer.Serialize(ScheduleProbe.Read(), JsonOptions)),
 
                 // 现场排障入口：把发现到的服务、属性、原始值全部吐出来

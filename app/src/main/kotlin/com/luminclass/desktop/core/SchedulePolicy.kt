@@ -56,3 +56,52 @@ internal object SchedulePolicy {
         else -> Action.Keep
     }
 }
+
+/**
+ * 直接模式的判定：ClassIsland 说一节，就录一节。
+ *
+ * 单独抽出来同样是为了能测——「上课通知来了但识别器没好」「下课通知来了但从来没上过课」
+ * 这些分支在真机上很难复现，而它们恰恰是最容易把一节课录丢的地方。
+ */
+internal object DirectPolicy {
+
+    /**
+     * @param phase 插件报的 phase；null/unknown 表示读不到，不能当成下课
+     * @param index 插件报的节次，0 表示没读到
+     * @param active 当前有会话
+     * @param currentIndex 正在录的节次
+     * @param sttReady 识别器是否就绪
+     * @param suppressed 这一节老师手动结束过
+     * @param sawLesson 这一轮里见过 lesson 没有（没见过就不认「下课」通知）
+     */
+    fun decide(
+        phase: String?,
+        index: Int,
+        active: Boolean,
+        currentIndex: Int,
+        sttReady: Boolean,
+        suppressed: Boolean,
+        sawLesson: Boolean
+    ): SchedulePolicy.Action = when {
+        // 读不到状态：什么都不做。宁可多录，也不能因为 ClassIsland 卡了一下就停课。
+        phase == null || phase == "unknown" -> SchedulePolicy.Action.Keep
+
+        phase != "lesson" ->
+            // 只有「确实上过课」才认下课。开机时 phase 本来就是 break，
+            // 这时候老师手动开的临时课不该被停掉。
+            if (active && sawLesson) SchedulePolicy.Action.Finish("ClassIsland 通知下课")
+            else SchedulePolicy.Action.Keep
+
+        // 上课通知，但识别器没就绪：等，别开一段没有文字的音频
+        !active && !sttReady -> SchedulePolicy.Action.Keep
+
+        // 上课通知，当前空着 → 开
+        !active && !suppressed -> SchedulePolicy.Action.Start(index.coerceAtLeast(1), "")
+
+        // 录着课、节次变了 → 换
+        active && index > 0 && index != currentIndex ->
+            SchedulePolicy.Action.Switch(index, "")
+
+        else -> SchedulePolicy.Action.Keep
+    }
+}

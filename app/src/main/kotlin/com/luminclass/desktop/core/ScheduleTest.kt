@@ -126,6 +126,92 @@ object ScheduleTest {
             expect("节次标识稳定", day.keyOf(physics), "$today|4|10:40")
             expect("空课表不做任何判定", DaySchedule(date = today).current(at(10, 45)), null)
 
+            // ---- 课表比对：相同就跳过覆盖，不同就必须覆盖
+            expect(
+                "同一份课表 → 认为相同（跳过写盘）",
+                day.sameLessons(DaySchedule(date = today, lessons = listOf(physics, history))),
+                true
+            )
+            expect(
+                "换了科目 → 认为不同（必须覆盖）",
+                day.sameLessons(DaySchedule(date = today, lessons = listOf(physics.copy(subject = "化学"), history))),
+                false
+            )
+            expect(
+                "调了时间 → 认为不同（必须覆盖）",
+                day.sameLessons(DaySchedule(date = today, lessons = listOf(physics.copy(start = "10:45"), history))),
+                false
+            )
+            expect(
+                "少了一节 → 认为不同（必须覆盖）",
+                day.sameLessons(DaySchedule(date = today, lessons = listOf(physics))),
+                false
+            )
+            expect(
+                "跨天 → 永远不同",
+                day.sameLessons(DaySchedule(date = "2000-01-01", lessons = listOf(physics, history))),
+                false
+            )
+
+            // ---- 直接模式：完全按 ClassIsland 的通知开关
+            check(
+                "直接模式 · 上课通知 + 空闲 → 开录",
+                DirectPolicy.decide(
+                    phase = "lesson", index = 3, active = false, currentIndex = -1,
+                    sttReady = true, suppressed = false, sawLesson = false
+                ),
+                SchedulePolicy.Action.Start(3, "")
+            )
+            check(
+                "直接模式 · 下课通知 + 刚上过课 → 收尾并总结",
+                DirectPolicy.decide(
+                    phase = "break", index = 3, active = true, currentIndex = 3,
+                    sttReady = true, suppressed = false, sawLesson = true
+                ),
+                SchedulePolicy.Action.Finish("ClassIsland 通知下课")
+            )
+            // 开机时 ClassIsland 本来就是课间；老师这时手动开的临时课不能被「下课通知」停掉
+            check(
+                "直接模式 · 课间通知 + 从没上过课 → 不动手动录音",
+                DirectPolicy.decide(
+                    phase = "break", index = 0, active = true, currentIndex = 9,
+                    sttReady = true, suppressed = false, sawLesson = false
+                ),
+                SchedulePolicy.Action.Keep
+            )
+            check(
+                "直接模式 · 状态读不到 → 绝不停课",
+                DirectPolicy.decide(
+                    phase = "unknown", index = 0, active = true, currentIndex = 3,
+                    sttReady = true, suppressed = false, sawLesson = true
+                ),
+                SchedulePolicy.Action.Keep
+            )
+            check(
+                "直接模式 · 识别器没就绪 → 先不开",
+                DirectPolicy.decide(
+                    phase = "lesson", index = 3, active = false, currentIndex = -1,
+                    sttReady = false, suppressed = false, sawLesson = false
+                ),
+                SchedulePolicy.Action.Keep
+            )
+            check(
+                "直接模式 · 上课通知换到下一节 → 收旧开新",
+                DirectPolicy.decide(
+                    phase = "lesson", index = 4, active = true, currentIndex = 3,
+                    sttReady = true, suppressed = false, sawLesson = true
+                ),
+                SchedulePolicy.Action.Switch(4, "")
+            )
+            check(
+                "直接模式 · 手动结束本节后 → 不重开",
+                DirectPolicy.decide(
+                    phase = "lesson", index = 3, active = false, currentIndex = -1,
+                    sttReady = true, suppressed = true, sawLesson = false
+                ),
+                SchedulePolicy.Action.Keep
+            )
+
             // 桥接契约：插件用 camelCase 序列化，字段名对不上会静默变成空课表
             val raw = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
                 .decodeFromString<com.luminclass.desktop.bridge.BridgeSchedule>(

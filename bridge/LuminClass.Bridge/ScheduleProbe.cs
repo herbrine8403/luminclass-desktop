@@ -44,8 +44,18 @@ public static class ScheduleProbe
             if (layout is null) return new(date, new(), "time-layout-missing");
 
             var items = ToList(ReadProp(layout, "Layouts"));
-            var classes = ToList(ReadProp(plan, "Classes"));
+            if (items.Count == 0) items = ToList(ReadProp(layout, "Items"));
             if (items.Count == 0) return new(date, new(), "layout-empty");
+
+            // 科目列表的属性名各版本不一样，逐个试
+            var classes = ToList(ReadProp(plan, "Classes"));
+            if (classes.Count == 0) classes = ToList(ReadProp(plan, "Subjects"));
+            if (classes.Count == 0) classes = ToList(ReadProp(plan, "ClassInfos"));
+
+            // TimeType 读不到时不能把课间当正课：那样课间会占掉一个 classIndex，
+            // 后面所有科目整体错位，生成一张「时间对、科目全错」的课表，
+            // 比读不到更危险——老师不会发现，录音却挂错了科目。
+            var hasType = items.Any(i => (ReadProp(i, "TimeType")?.ToString() ?? "").Length > 0);
 
             // 两种常见结构：
             //   A. Classes 与 Layouts 等长，课间项也占一个位置 → 逐项对齐；
@@ -54,17 +64,23 @@ public static class ScheduleProbe
             var lessons = new List<Lesson>();
             var classIdx = 0;
             var seq = 0;
+            var skippedNoSubject = 0;
 
             foreach (var item in items)
             {
                 var type = (ReadProp(item, "TimeType")?.ToString() ?? "").ToLowerInvariant();
-                var isBreak = type.Contains("break");
+                var isBreak = type.Contains("break") || type.Contains("rest") || type.Contains("recess");
 
                 string subject;
                 if (aligned)
                 {
                     subject = classIdx < classes.Count ? SubjectOf(classes[classIdx]) : "";
                     classIdx++;
+                }
+                else if (!hasType)
+                {
+                    // 没有类型信息且数量不等：只能按位置硬配，超出部分视为空
+                    subject = classIdx < classes.Count ? SubjectOf(classes[classIdx++]) : "";
                 }
                 else
                 {
@@ -76,13 +92,23 @@ public static class ScheduleProbe
                 var start = Clock(ReadProp(item, "StartTime"));
                 var end = Clock(ReadProp(item, "EndTime"));
                 if (start is null || end is null) continue;
-                if (string.IsNullOrWhiteSpace(subject)) continue;
 
                 seq++;
+                if (string.IsNullOrWhiteSpace(subject))
+                {
+                    // 时间读到了、科目没读到：保留这一节。间接模式靠起止时间开关录，
+                    // 丢掉它等于整节课不录；科目可以之后再修。
+                    skippedNoSubject++;
+                    subject = "未命名";
+                }
+
                 lessons.Add(new Lesson(seq, subject, start, end));
             }
 
-            return new(date, lessons, lessons.Count == 0 ? "lessons-empty" : "");
+            var note = lessons.Count == 0
+                ? (skippedNoSubject > 0 ? "lessons-empty:subjects-missing" : "lessons-empty")
+                : "";
+            return new(date, lessons, note);
         }
         catch (Exception ex)
         {
@@ -104,7 +130,10 @@ public static class ScheduleProbe
             var hit = plans.FirstOrDefault(p => ReadProp(p, flag) is bool b && b);
             if (hit is not null) return hit;
         }
-        return plans.FirstOrDefault();
+        // 有多个 plan 时优先挑真的带课的那份：空 plan 在 ClassIsland 里很常见
+        // （新建但没排课的、临时复制的），选中它就会得到一张空课表。
+        var withClasses = plans.FirstOrDefault(p => ToList(ReadProp(p, "Classes")).Count > 0);
+        return withClasses ?? plans.FirstOrDefault();
     }
 
     private static object? FindLayout(object profile, object plan)
@@ -124,7 +153,7 @@ public static class ScheduleProbe
     private static string SubjectOf(object? classInfo)
     {
         if (classInfo is null) return "";
-        foreach (var name in new[] { "Name", "SubjectName", "DisplayName", "Subject" })
+        foreach (var name in new[] { "Name", "SubjectName", "Subject", "CourseName", "DisplayName" })
         {
             var v = ReadProp(classInfo, name);
             if (v is string s && !string.IsNullOrWhiteSpace(s)) return s.Trim();

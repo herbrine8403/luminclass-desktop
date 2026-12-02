@@ -5,6 +5,35 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.time.LocalTime
 
+/**
+ * 和 ClassIsland 的两种对接方式。
+ *
+ * 之前只有一种「混着来」的实现：既拉课表、又看 phase，两边都不完整时互相拆台，
+ * 于是出现了「已连接 / 未读到课表」「课上显示课间」这种自相矛盾的界面。
+ * 现在明确分开，各走各的路，各自都能独立解释清楚。
+ */
+@Serializable
+enum class BridgeMode {
+    /**
+     * 间接模式（默认）。
+     *
+     * 每 5 分钟向 ClassIsland 要一份今天的课表和时间表，存到本地，按它定时开关录音。
+     * 只借 ClassIsland 的「课表数据」，不依赖它实时的状态判断——课表是死的，
+     * 比 phase 稳，也不会被「读不到科目名」这类反射问题带偏。
+     * 这也补上了 LuminClass 自己不能编辑课表的短板。
+     */
+    INDIRECT,
+
+    /**
+     * 直接模式。
+     *
+     * 完全听 ClassIsland 的：插件说上课，就开始录并告知第几节、什么课；
+     * 插件说下课，就结束并总结。本地不存课表、不做时间推算。
+     * 适合课表结构特别复杂、或学校已经在 ClassIsland 里把课表维护得很准的场景。
+     */
+    DIRECT
+}
+
 @Serializable
 data class Period(
     val index: Int,
@@ -68,6 +97,15 @@ data class AppConfig(
 
     /** ClassIsland 桥接端口。 */
     val bridgePort: Int = 51823,
+
+    /**
+     * 与 ClassIsland 的对接方式。
+     *
+     * 默认间接模式：绝大多数教室的场景是「ClassIsland 排课、LuminClass 跟着录」，
+     * 让 LC 每 5 分钟抄一份课表本地存着，既不怕 ClassIsland 中途退出，
+     * 也不受插件读实时状态是否准确的影响。
+     */
+    val bridgeMode: BridgeMode = BridgeMode.INDIRECT,
 
     /** 没有桥接时的兜底课表。 */
     val timetable: List<Period> = defaultTimetable()

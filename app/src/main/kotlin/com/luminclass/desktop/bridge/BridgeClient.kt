@@ -16,7 +16,16 @@ data class BridgeState(
     val lessonIndex: Int = 0,
     val remainingSeconds: Int = 0,
     @SerialName("lessonStart") val lessonStart: String? = null,
-    @SerialName("lessonEnd") val lessonEnd: String? = null
+    @SerialName("lessonEnd") val lessonEnd: String? = null,
+    /**
+     * 状态变更序号：插件每检测到一次「上课 / 下课 / 换节」就 +1。
+     *
+     * 直接模式靠它判断「这是一次新通知」还是「同一状态的重复播报」。
+     * 老插件没有这个字段，反序列化后恒为 0，此时退回比较 phase + index。
+     */
+    val revision: Long = 0,
+    /** phase 是怎么判出来的：state-enum / item-type / active-flag / subject / clock / none。排障用。 */
+    val phaseReason: String = ""
 )
 
 @Serializable

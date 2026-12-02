@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -27,6 +28,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -48,6 +50,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.rememberDialogState
 import com.luminclass.desktop.ai.AgnesClient
 import com.luminclass.desktop.config.AppConfig
+import com.luminclass.desktop.config.BridgeMode
 import com.luminclass.desktop.core.BuildInfo
 import com.luminclass.desktop.core.ClassroomExport
 import com.luminclass.desktop.core.Diagnostics
@@ -58,6 +61,7 @@ import com.luminclass.desktop.session.LessonRecord
 import com.luminclass.desktop.session.LessonState
 import com.luminclass.desktop.session.ScheduleSource
 import com.luminclass.desktop.ui.theme.LuminClassTheme
+import com.luminclass.desktop.ui.touchScroll
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -72,6 +76,7 @@ fun TodayPage(engine: Engine, state: Engine.State) {
     // 用 id 记，不用对象引用：录制中 LessonRecord 每隔几秒就被替换一次，
     // 存引用的话弹窗里的句子会停在打开那一刻，看着像"识别卡住了"。
     var detailId by remember { mutableStateOf<String?>(null) }
+    val timelineState = rememberLazyListState()
 
     Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
         Header(
@@ -103,7 +108,11 @@ fun TodayPage(engine: Engine, state: Engine.State) {
                     EmptyHint("今天还没有记录。上课时间到会自动开始，也可以点下面的按钮手动开录。")
                     Spacer(Modifier.height(12.dp))
                 } else {
-                    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LazyColumn(
+                        modifier = Modifier.touchScroll(timelineState),
+                        state = timelineState,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         items(state.today) { lesson ->
                             LessonCard(lesson, onClick = { detailId = lesson.id })
                         }
@@ -136,6 +145,7 @@ private fun TranscriptDialog(lesson: LessonRecord, config: AppConfig, onClose: (
     val clipboard = LocalClipboardManager.current
     var exporting by remember { mutableStateOf(false) }
     var exportMsg by remember { mutableStateOf<String?>(null) }
+    val transcriptState = rememberLazyListState()
     Dialog(
         onCloseRequest = onClose,
         title = "${lesson.index.toString().padStart(2, '0')} ${lesson.subject} · 转写全文",
@@ -165,7 +175,8 @@ private fun TranscriptDialog(lesson: LessonRecord, config: AppConfig, onClose: (
                     }
                 } else {
                     LazyColumn(
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        modifier = Modifier.weight(1f).fillMaxWidth().touchScroll(transcriptState),
+                        state = transcriptState,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(lesson.segments) { seg ->
@@ -252,7 +263,11 @@ private fun StatusLine(state: Engine.State) {
                 append(state.modelMessage.ifBlank { if (state.modelReady) "本地识别就绪" else "准备中" })
                 if (state.bridgeOnline) {
                     append(" · ClassIsland 已连接")
-                    append(if (state.bridgePhase == "lesson") "（上课中）" else "（当前未上课）")
+                    // 「上课中 / 课间」只看 activeIndex——它来自课表或上/下课通知，
+                    // 不再拿插件自报的 phase 猜。插件读不到科目名时 phase 会说课间，
+                    // 这就是 0.2.12 界面上「明明在上课却显示课间」的来源。
+                    append(if (state.activeIndex > 0) "（第 ${state.activeIndex} 节）" else "（课间）")
+                    if (state.scheduleSource == ScheduleSource.PHASE) append(" · 课表未读到")
                 }
                 if (state.serverConfigured) append(" · 服务端已配置")
             },
@@ -332,8 +347,12 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
             InfoRow(
                 "今日课表",
                 when (state.scheduleSource) {
-                    ScheduleSource.CLASSISLAND -> "${state.todaySchedule.size} 节 · 来自 ClassIsland"
-                    ScheduleSource.PHASE -> "按上下课状态（课表未读到）"
+                    ScheduleSource.CLASSISLAND -> buildString {
+                        append("${state.todaySchedule.size} 节 · 来自 ClassIsland")
+                        if (state.scheduleSyncedAt.isNotBlank()) append(" · ${state.scheduleSyncedAt} 同步")
+                    }
+                    ScheduleSource.DIRECT -> "不保存课表 · 按 ClassIsland 通知开关"
+                    ScheduleSource.PHASE -> "课表未读到 · 按上下课状态"
                     ScheduleSource.CONFIG -> "${state.todaySchedule.size} 节 · 固定课表"
                     ScheduleSource.NONE -> "未获取"
                 },
@@ -343,10 +362,19 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
             )
             InfoRow("当前节次", state.currentPeriodLabel.ifBlank { "无课" })
             InfoRow(
+                "对接方式",
+                if (state.bridgeMode == BridgeMode.DIRECT) "直接模式 · 听 ClassIsland 通知"
+                else "间接模式 · 每 5 分钟同步课表"
+            )
+            InfoRow(
                 "ClassIsland",
                 when {
+                    // 插件端口通了、但读不到 ClassIsland 内部状态：这不是「未连接」，
+                    // 说成「未连接」会让人去查网络，其实该查的是插件和 CI 的版本搭配。
+                    !state.bridgeOnline && state.bridgePhase == "unknown" ->
+                        "插件在，但读不到课堂状态"
                     !state.bridgeOnline -> "未连接"
-                    state.bridgePhase == "lesson" -> "已连接 · 上课中"
+                    state.activeIndex > 0 -> "已连接 · 第 ${state.activeIndex} 节"
                     else -> "已连接 · 课间"
                 }
             )
@@ -400,6 +428,7 @@ private fun LiveCard(engine: Engine, state: Engine.State) {
  */
 @Composable
 private fun ScheduleDialog(state: Engine.State, onClose: () -> Unit) {
+    val scheduleListState = rememberLazyListState()
     Dialog(
         onCloseRequest = onClose,
         title = "今日课表 · ${LocalDate.now().format(dateFormatter)}",
@@ -409,8 +438,9 @@ private fun ScheduleDialog(state: Engine.State, onClose: () -> Unit) {
             Column(Modifier.fillMaxSize().padding(20.dp)) {
                 Text(
                     when (state.scheduleSource) {
-                        ScheduleSource.CLASSISLAND -> "来自 ClassIsland，每半小时对一次，临时调课能跟上。"
-                        ScheduleSource.PHASE -> "课表没读到，正在按 ClassIsland 的上下课状态开关录音。"
+                        ScheduleSource.CLASSISLAND -> "来自 ClassIsland，每 5 分钟对一次；内容没变就不覆盖。"
+                        ScheduleSource.DIRECT -> "直接模式下不保存课表：上课、下课都由 ClassIsland 当场通知。"
+                        ScheduleSource.PHASE -> "课表没读到，正在按 ClassIsland 的上下课状态开关录音。可在设置里改用直接模式。"
                         ScheduleSource.CONFIG -> "未连接 ClassIsland，用的是固定课表（config.json 可改）。"
                         ScheduleSource.NONE -> "还没拿到课表。"
                     },
@@ -429,7 +459,11 @@ private fun ScheduleDialog(state: Engine.State, onClose: () -> Unit) {
                 HorizontalDivider()
                 Spacer(Modifier.height(12.dp))
 
-                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                LazyColumn(
+                    Modifier.weight(1f).touchScroll(scheduleListState),
+                    state = scheduleListState,
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
                     items(state.todaySchedule) { p ->
                         val current = p.index == state.activeIndex
                         Row(
@@ -580,6 +614,7 @@ fun ReportPage(engine: Engine, state: Engine.State) {
     var detailId by remember { mutableStateOf<String?>(null) }
     var exporting by remember { mutableStateOf(false) }
     var exportMsg by remember { mutableStateOf<String?>(null) }
+    val reportListState = rememberLazyListState()
 
     Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -620,7 +655,11 @@ fun ReportPage(engine: Engine, state: Engine.State) {
             EmptyHint("今天还没有可汇总的课。上完一节再来，这里会按时间顺序列出摘要与板书截图。")
             return@Column
         }
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(
+            modifier = Modifier.touchScroll(reportListState),
+            state = reportListState,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             items(state.today) { lesson ->
                 Card(Modifier.fillMaxWidth().clickable { detailId = lesson.id }) {
                     Column(Modifier.padding(20.dp)) {
@@ -728,6 +767,7 @@ fun AskPage(engine: Engine, state: Engine.State) {
 fun SettingsPage(engine: Engine, state: Engine.State) {
     var cfg by remember { mutableStateOf(engine.config) }
     var saved by remember { mutableStateOf(false) }
+    val settingsScroll = rememberScrollState()
 
     fun patch(block: (AppConfig) -> AppConfig) {
         cfg = block(cfg)
@@ -736,11 +776,38 @@ fun SettingsPage(engine: Engine, state: Engine.State) {
 
     Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 24.dp)) {
         Header("设置", "改完记得点保存；保存后立即生效，不用重启")
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+        Column(
+            Modifier.weight(1f)
+                .verticalScroll(settingsScroll)
+                .touchScroll(settingsScroll)
+        ) {
             SectionCard("班级") {
                 Field("班级名称", cfg.className) { v -> patch { it.copy(className = v) } }
                 Field("班级 ID", cfg.classId) { v -> patch { it.copy(classId = v) } }
                 Field("教师", cfg.teacher) { v -> patch { it.copy(teacher = v) } }
+            }
+            Spacer(Modifier.height(16.dp))
+
+            SectionCard("ClassIsland 对接") {
+                ModeOption(
+                    title = "间接模式（推荐）",
+                    desc = "每 5 分钟同步一次今日课表，按课表时间自动开始/结束；" +
+                        "ClassIsland 中途退出也能录完这一天。课表内容没变就不覆盖。",
+                    selected = cfg.bridgeMode == BridgeMode.INDIRECT
+                ) { patch { it.copy(bridgeMode = BridgeMode.INDIRECT) } }
+                Spacer(Modifier.height(8.dp))
+                ModeOption(
+                    title = "直接模式",
+                    desc = "完全听 ClassIsland：上课通知即开始录制并带上课程信息，" +
+                        "下课通知即结束并生成单课总结；本地不保存课表。",
+                    selected = cfg.bridgeMode == BridgeMode.DIRECT
+                ) { patch { it.copy(bridgeMode = BridgeMode.DIRECT) } }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "切换后点「保存」生效；正在录的这一节不会被打断。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.outline
+                )
             }
             Spacer(Modifier.height(16.dp))
 
@@ -824,6 +891,41 @@ private fun SectionCard(title: String, content: @Composable () -> Unit) {
             Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.height(12.dp))
             content()
+        }
+    }
+}
+
+/**
+ * 二选一的模式卡片。
+ *
+ * 用整块可点，而不是只让那个小圆点可点：教室大屏上手指比鼠标粗得多，
+ * 只有 20px 的 radio 基本点不中。
+ */
+@Composable
+private fun ModeOption(title: String, desc: String, selected: Boolean, onSelect: () -> Unit) {
+    Card(
+        Modifier.fillMaxWidth().clickable { onSelect() },
+        colors = CardDefaults.cardColors(
+            containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        )
+    ) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            RadioButton(selected = selected, onClick = onSelect)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    desc,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
     }
 }
