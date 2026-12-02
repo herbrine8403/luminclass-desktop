@@ -46,10 +46,7 @@ object Startup {
     /** 注册表里那条命令的原文；没配自启时返回 null。 */
     fun readValue(): String? {
         if (!isWindows) return null
-        val out = runCatching {
-            ProcessBuilder("reg", "query", KEY, "/v", NAME)
-                .redirectErrorStream(true).start().inputStream.bufferedReader().readText()
-        }.getOrDefault("")
+        val out = runReg(listOf("query", KEY, "/v", NAME)) ?: return null
         // reg 的输出是系统 ANSI 编码，中文路径读进来会花，但路径不影响判断：
         // 我们只关心「参数在不在」，不解析路径本身。
         val line = out.lineSequence().firstOrNull {
@@ -62,14 +59,68 @@ object Startup {
 
     fun setEnabled(enabled: Boolean): Boolean {
         if (!isWindows) return false
+        if (!enabled) {
+            runReg(listOf("delete", KEY, "/v", NAME, "/f"))
+            return readValue() == null
+        }
+        // 优先走 .reg 导入。
+        //
+        // 为什么不直接 `reg add /d "..."`：这个值**既含空格又含内层引号**
+        // （"C:\Program Files\...\LuminClass.exe" --autostart），Java 传到
+        // reg.exe 中间要过一层命令行转义，转坏了就是「命令返回 0、值却没落地」。
+        // 0.2.12 的 CI 正是这么挂的：boot.log 里 registry=未启用，reg query 全空。
+        // .reg 是纯文本，引号和反斜杠只按文件格式转义一次，稳得多。
+        if (importReg()) return true
+        // 兜底：万一 .reg 被组策略拦了，再试命令行写法，但仍以「读回来对不对」为准
+        runReg(listOf("add", KEY, "/v", NAME, "/t", "REG_SZ", "/d", "\"${exePath()}\" $ARG", "/f"))
+        return readValue()?.contains(ARG) == true
+    }
+
+    /**
+     * 用 .reg 文件写一遍。
+     *
+     * 内容全是 ASCII 时 reg import 也要 UTF-16LE + BOM 才稳（路径里可能有中文），
+     * 所以自己写 BOM，不能指望 writeText 帮忙。
+     */
+    private fun importReg(): Boolean {
+        val exe = exePath().replace("\\", "\\\\")
+        val content = buildString {
+            append("Windows Registry Editor Version 5.00\r\n\r\n")
+            append("[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run]\r\n")
+            // 值里的引号要写成 \" ，这是 .reg 格式的规定
+            append("\"$NAME\"=\"\\\"$exe\\\" $ARG\"\r\n")
+        }
+        val file = File(Paths.data, "autostart.reg")
         return runCatching {
-            val cmd = if (enabled) {
-                listOf("reg", "add", KEY, "/v", NAME, "/t", "REG_SZ", "/d", "\"${exePath()}\" $ARG", "/f")
-            } else {
-                listOf("reg", "delete", KEY, "/v", NAME, "/f")
+            file.outputStream().use { os ->
+                os.write(byteArrayOf(0xFF.toByte(), 0xFE.toByte())) // UTF-16LE BOM
+                os.write(content.toByteArray(Charsets.UTF_16LE))
             }
-            ProcessBuilder(cmd).redirectErrorStream(true).start().waitFor() == 0
-        }.getOrDefault(false)
+            runReg(listOf("import", file.absolutePath)) != null &&
+                readValue()?.contains(ARG) == true
+        }.also { file.delete() }.getOrDefault(false)
+    }
+
+    /** 跑一次 reg.exe，返回它的输出；失败返回 null。全程留日志，现场只看 boot.log。 */
+    private fun runReg(args: List<String>): String? = runCatching {
+        val cmd = listOf(regExe()) + args
+        val p = ProcessBuilder(cmd).redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        val code = p.waitFor()
+        Paths.log("startup", "reg ${args.firstOrNull()} → exit=$code out=${out.trim().take(300)}")
+        if (code == 0) out else null
+    }.onFailure {
+        Paths.log("startup", "reg 调用异常: ${it::class.simpleName}: ${it.message}")
+    }.getOrNull()
+
+    /** reg.exe 的绝对路径。依赖 PATH 在某些机器上会静默失败，宁可拼死路径。 */
+    private fun regExe(): String {
+        val root = System.getenv("SystemRoot") ?: System.getenv("windir")
+        if (root != null) {
+            val f = File(root, "System32\\reg.exe")
+            if (f.isFile) return f.absolutePath
+        }
+        return "reg"
     }
 
     /**

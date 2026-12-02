@@ -170,9 +170,9 @@ private fun runGui(silentStart: Boolean = false): Int {
     }
     // 每次启动都重写一遍：老版本写进注册表的是不带参数的裸 exe 路径，
     // 光靠升级客户端不会自己变，重写一次开机才会真的静默。
-    runCatching { Startup.apply(config.autoStart) }
+    val regOk = runCatching { Startup.apply(config.autoStart) }.getOrDefault(false)
     bootLog("autostart=${config.autoStart} silent=${config.silent} silentStart=$silentStart")
-    bootLog("registry=${Startup.describe()} config=${Paths.config.absolutePath}")
+    bootLog("registry 写入=$regOk 状态=${Startup.describe()} config=${Paths.config.absolutePath}")
 
     return try {
         application {
