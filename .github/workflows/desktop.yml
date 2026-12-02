@@ -333,6 +333,17 @@ jobs:
                 Add-Problem "自启模式仍出现了可见窗口：$(($shown | ForEach-Object { $_.ProcessName }) -join ',')"
               }
               Write-Host "自启静默：引擎就绪=$silentReady 可见窗口=$($shown.Count)"
+
+              # 唤回：老师早上双击图标，窗口必须真的画出来。
+              # 静默启动时渲染器一次都没跑过，这条路径和白天的「关窗口再唤回」不同，
+              # 必须单独验一次，否则很可能出现「点了没反应」或「白窗口」。
+              $null = Start-Process -FilePath $exe -PassThru
+              Start-Sleep -Seconds 20
+              $awake = @(Get-Process -Name javaw -ErrorAction SilentlyContinue |
+                         Where-Object { $_.MainWindowHandle -ne 0 })
+              if ($awake.Count -eq 0) { Add-Problem '静默启动后双击唤不回界面（没有可见窗口）' }
+              Write-Host "唤回：可见窗口=$($awake.Count)"
+
               Get-Process javaw, java, LuminClass -ErrorAction SilentlyContinue |
                 Stop-Process -Force -ErrorAction SilentlyContinue
               Start-Sleep -Seconds 2
