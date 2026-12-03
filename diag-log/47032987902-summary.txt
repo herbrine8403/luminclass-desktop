@@ -1,0 +1,5 @@
+launcher.log = 1478 字节
+app.log = 0 字节
+boot.log = 733 字节
+fatal.log 不存在
+

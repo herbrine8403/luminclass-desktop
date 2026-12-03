@@ -1,0 +1,13 @@
+2026-12-03T04:12:46.111690500 version=0.2.15
+2026-12-03T04:12:46.135103300 start args=
+2026-12-03T04:12:46.135103300 os=Windows Server 2025 10.0
+2026-12-03T04:12:46.135103300 java=21.0.13.1 (Eclipse Adoptium)
+2026-12-03T04:12:46.135103300 data=C:\Users\runneradmin\AppData\Local\LuminClassData
+2026-12-03T04:12:46.137133 user.dir=C:\Program Files\LuminClass
+2026-12-03T04:12:46.137133 renderApi=(default)
+2026-12-03T04:12:46.235076900 screen=java.awt.Dimension[width=1024,height=768]
+2026-12-03T04:12:46.939683200 收到二次启动请求，主界面已唤回
+2026-12-03T04:12:46.941712700 application 已进入
+2026-12-03T04:12:47.000979 第二个实例：请求显示主界面，应答=true
+2026-12-03T04:12:47.007310300 GUI=ready
+

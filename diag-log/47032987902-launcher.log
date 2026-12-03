@@ -1,0 +1,18 @@
+[launcher] ---- GUI ----
+[launcher] dir=C:\Program Files\LuminClass
+[launcher] java=C:\Program Files\LuminClass\runtime\bin\javaw.exe
+[launcher] 使用默认渲染器
+"C:\Program Files\LuminClass\runtime\bin\javaw.exe" -Dskiko.library.path="C:\Program Files\LuminClass\app" -Dcompose.application.configure.swing.globals=true -Djpackage.app-path="C:\Program Files\LuminClass\LuminClass.exe" -cp "app\*" com.luminclass.desktop.MainKt
+[launcher] ---- GUI ----
+[launcher] dir=C:\Program Files\LuminClass
+[launcher] java=C:\Program Files\LuminClass\runtime\bin\javaw.exe
+[launcher] 使用默认渲染器
+[launcher] 开机自启模式：窗口不显示，后台直接开录
+"C:\Program Files\LuminClass\runtime\bin\javaw.exe" -Dskiko.library.path="C:\Program Files\LuminClass\app" -Dcompose.application.configure.swing.globals=true -Djpackage.app-path="C:\Program Files\LuminClass\LuminClass.exe" -cp "app\*" com.luminclass.desktop.MainKt --autostart
+[launcher] ---- GUI ----
+[launcher] dir=C:\Program Files\LuminClass
+[launcher] java=C:\Program Files\LuminClass\runtime\bin\javaw.exe
+[launcher] 使用默认渲染器
+"C:\Program Files\LuminClass\runtime\bin\javaw.exe" -Dskiko.library.path="C:\Program Files\LuminClass\app" -Dcompose.application.configure.swing.globals=true -Djpackage.app-path="C:\Program Files\LuminClass\LuminClass.exe" -cp "app\*" com.luminclass.desktop.MainKt
+[launcher] 子进程正常退出（已有实例在跑，或用户主动关掉了）
+
