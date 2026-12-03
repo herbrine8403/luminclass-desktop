@@ -360,10 +360,16 @@ private fun transcribeToFile(modelDir: File, wav: File): Int {
 private fun micTest(seconds: Int): Int {
     val log = File(Paths.data, "mic.log")
     val sb = StringBuilder()
+    val cfg = runCatching { AppConfig.load() }.getOrDefault(AppConfig())
     return try {
         var frames = 0
         var energy = 0.0
-        val cap = AudioCapture()
+        // 跟随设置里选定的设备：否则「设置里选了 USB 麦，--mic-test 却测的是板载麦」，
+        // 测出来是 PASS，上课录出来还是空的。
+        val cap = AudioCapture(preferred = cfg.audioDevice)
+        sb.appendLine("configured=${cfg.audioDevice.ifBlank { "（自动）" }}")
+        sb.appendLine("devices:")
+        sb.append(AudioCapture.describeDevices())
         cap.start(
             onFrame = { frame ->
                 frames++
@@ -376,6 +382,7 @@ private fun micTest(seconds: Int): Int {
         val rms = if (frames > 0) sqrt(energy / (frames * 320)).toFloat() else 0f
         val db = 20 * kotlin.math.log10(maxOf(rms, 1e-6f))
         sb.appendLine("device=${cap.deviceName}")
+        if (cap.fallbackReason.isNotBlank()) sb.appendLine("fallback=${cap.fallbackReason}")
         sb.appendLine("sourceRate=${cap.sourceRate}")
         sb.appendLine("frames=$frames (~${frames * 20 / 1000} s)")
         sb.appendLine("rmsDb=%.1f".format(db))

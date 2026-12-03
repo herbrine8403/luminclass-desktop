@@ -23,6 +23,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -33,6 +35,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +52,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.rememberDialogState
 import com.luminclass.desktop.ai.AgnesClient
+import com.luminclass.desktop.audio.AudioCapture
+import com.luminclass.desktop.audio.InputDevice
+import com.luminclass.desktop.audio.ProbeResult
 import com.luminclass.desktop.config.AppConfig
 import com.luminclass.desktop.config.BridgeMode
 import com.luminclass.desktop.core.BuildInfo
@@ -779,6 +785,24 @@ fun SettingsPage(engine: Engine, state: Engine.State) {
     var saved by remember { mutableStateOf(false) }
     val settingsScroll = rememberScrollState()
 
+    // 设备清单要真去问系统，枚举混音器在部分机器上会卡几百毫秒，所以放 IO 线程、只做一次
+    val scope = rememberCoroutineScope()
+    var devices by remember { mutableStateOf<List<InputDevice>>(emptyList()) }
+    var devicesLoading by remember { mutableStateOf(true) }
+    var deviceMenu by remember { mutableStateOf(false) }
+    var micProbe by remember { mutableStateOf("") }
+    var probing by remember { mutableStateOf(false) }
+
+    suspend fun reloadDevices() {
+        devicesLoading = true
+        devices = withContext(Dispatchers.IO) {
+            runCatching { AudioCapture.listInputDevices() }.getOrDefault(emptyList())
+        }
+        devicesLoading = false
+    }
+
+    LaunchedEffect(Unit) { reloadDevices() }
+
     fun patch(block: (AppConfig) -> AppConfig) {
         cfg = block(cfg)
         saved = false
@@ -842,6 +866,118 @@ fun SettingsPage(engine: Engine, state: Engine.State) {
                 Field("每日上限", cfg.agnes.dailyLimit.toString(), keyboard = KeyboardType.Number) { v ->
                     v.toIntOrNull()?.let { n -> patch { it.copy(agnes = it.agnes.copy(dailyLimit = n)) } }
                 }
+            }
+            Spacer(Modifier.height(16.dp))
+
+            SectionCard("麦克风") {
+                Text(
+                    if (cfg.audioDevice.isBlank()) "自动选择（推荐）" else cfg.audioDevice,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (cfg.audioDevice.isBlank()) {
+                        "按名字和采样率挑最像麦克风的那个。插了 USB 麦又想确保用它，就在这里钉死。"
+                    } else {
+                        "已钉死这个设备；它不存在或打不开时会自动回退，原因写在日志与下面的测试结果里。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box {
+                        OutlinedButton(onClick = { deviceMenu = true }) { Text("选择设备") }
+                        DropdownMenu(
+                            expanded = deviceMenu,
+                            onDismissRequest = { deviceMenu = false },
+                            // 设备名普遍很长（"麦克风阵列 (Realtek(R) Audio)"），
+                            // 不给宽度会折成两行、每行都断开，反而更难选
+                            modifier = Modifier.widthIn(min = 340.dp, max = 560.dp)
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("自动选择（推荐）") },
+                                onClick = {
+                                    patch { it.copy(audioDevice = "") }
+                                    micProbe = ""
+                                    deviceMenu = false
+                                }
+                            )
+                            devices.forEach { d ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            buildString {
+                                                append(d.name)
+                                                append(" · ")
+                                                append(d.sampleRate)
+                                                append("Hz")
+                                                // 回环设备也列出来（有人确实要录系统声音），但必须标出来
+                                                if (d.loopback) append(" · 回环，别选")
+                                            }
+                                        )
+                                    },
+                                    onClick = {
+                                        patch { it.copy(audioDevice = d.name) }
+                                        micProbe = ""
+                                        deviceMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    OutlinedButton(onClick = { scope.launch { reloadDevices() } }) {
+                        Text(if (devicesLoading) "读取中…" else "刷新列表")
+                    }
+                    OutlinedButton(
+                        enabled = !probing,
+                        onClick = {
+                            probing = true
+                            micProbe = "正在录音 3 秒，请对着麦克风说话…"
+                            scope.launch {
+                                val r = withContext(Dispatchers.IO) {
+                                    runCatching { AudioCapture.probe(cfg.audioDevice, 3) }
+                                        .getOrElse { ProbeResult(false, note = it.message ?: "测试失败") }
+                                }
+                                // 回退过就把原因带上：否则「怎么不是我刚选的麦」会一直是个谜
+                                val note = if (r.note.isNotBlank()) "（${r.note}）" else ""
+                                micProbe = when {
+                                    !r.ok -> "打不开：${r.note.ifBlank { "没有采到任何音频" }}"
+                                    r.rmsDb < -55 -> "已打开「${r.device}」，但几乎没声音（${"%.0f".format(r.rmsDb)} dB）$note。" +
+                                        "检查系统隐私设置，或换一个设备。"
+                                    else -> "正常：「${r.device}」，电平 ${"%.0f".format(r.rmsDb)} dB，" +
+                                        "采到 ${r.frames * 20 / 1000} 秒音频$note。"
+                                }
+                                probing = false
+                            }
+                        }
+                    ) { Text(if (probing) "测试中…" else "测试 3 秒") }
+                }
+                if (micProbe.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        micProbe,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (micProbe.startsWith("正常")) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.error
+                    )
+                }
+                if (!devicesLoading && devices.isEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "一个可录音的设备都没读到：可能是系统隐私设置挡了麦克风，或声卡驱动没装。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "「测试 3 秒」用的是上面选中的设备（还没点保存也生效），会临时占用麦克风；" +
+                        "正在录课时先别测。设备名跟驱动走，换了 USB 口可能改名，那时要重新选一次。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.outline
+                )
             }
             Spacer(Modifier.height(16.dp))
 

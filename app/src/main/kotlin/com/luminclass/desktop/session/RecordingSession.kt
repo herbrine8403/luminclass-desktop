@@ -25,7 +25,7 @@ class RecordingSession(
     val record: LessonRecord,
     private val stt: LocalStt?,
     private val config: AppConfig,
-    private val source: AudioSource = AudioCapture(),
+    private val source: AudioSource = AudioCapture(preferred = config.audioDevice),
     private val onSentence: (LessonRecord, TranscriptSegment) -> Unit = { _, _ -> }
 ) : AutoCloseable {
 
@@ -42,6 +42,10 @@ class RecordingSession(
     private var shotter: Screenshotter? = null
 
     var micName: String = ""
+        private set
+
+    /** 指定的麦克风没打开、实际换用了别的设备时的原因；正常为 null。 */
+    @Volatile var micWarning: String? = null
         private set
     @Volatile var lastError: String? = null
         private set
@@ -86,6 +90,11 @@ class RecordingSession(
                 Paths.log("rec", "启动采集失败: ${it.message}")
             }
         micName = cap.deviceName
+        // 选好的设备打不开不能只在日志里说一句：老师看不到日志，
+        // 只会觉得「这软件录得不对」。把原因顶到界面上。
+        (cap as? com.luminclass.desktop.audio.AudioCapture)?.fallbackReason
+            ?.takeIf { it.isNotBlank() }
+            ?.let { micWarning = it }
 
         worker = Thread({ pump() }, "luminclass-rec-${record.id}").apply { isDaemon = true; start() }
         ticker = Thread({ heartbeat() }, "luminclass-tick-${record.id}").apply { isDaemon = true; start() }

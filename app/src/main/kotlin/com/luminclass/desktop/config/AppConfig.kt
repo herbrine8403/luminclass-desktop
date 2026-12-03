@@ -95,6 +95,15 @@ data class AppConfig(
     /** 是否保留原始音频。8 小时 16 kHz 单声道约 900 MB/天，默认关。 */
     val saveAudio: Boolean = false,
 
+    /**
+     * 指定录音设备（AudioSystem 混音器全名）。空 = 自动挑选。
+     *
+     * 教室机的坑：插了 USB 领夹麦，系统里同时存在板载阵列麦和 USB 麦，
+     * 自动挑只看名字和采样率，选中哪个全看枚举顺序。选错了照样「有声音」，
+     * 但录的是讲台背面的风扇声或隔壁班。所以要能钉死一个。
+     */
+    val audioDevice: String = "",
+
     /** ClassIsland 桥接端口。 */
     val bridgePort: Int = 51823,
 

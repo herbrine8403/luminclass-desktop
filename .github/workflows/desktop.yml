@@ -210,6 +210,24 @@ jobs:
             throw 'schedule-test 未通过'
           }
 
+      # 麦克风选择：设备清单与「打开指定设备」这条路径以前完全没有断言。
+      # runner 上没有真麦克风，所以不要求 PASS，只要求这条链路能走完并写出清单——
+      # 走到这里说明枚举混音器、匹配设备名、回退逻辑都没抛异常。
+      - name: Smoke test (microphone device)
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:ProgramFiles 'LuminClass\LuminClass.exe'
+          $p = Start-Process -FilePath $exe -ArgumentList '--mic-test','1' -PassThru
+          if (-not $p.WaitForExit(90000)) { $p.Kill(); throw 'mic-test 超时' }
+          $log = Join-Path $env:LOCALAPPDATA 'LuminClassData\mic.log'
+          if (Test-Path $log) { Write-Host '--- mic.log ---'; Get-Content $log }
+          if (-not (Test-Path $log)) { throw 'mic-test 没有写出 mic.log' }
+          foreach ($needle in @('configured=', 'devices:', 'RESULT=')) {
+            if (-not (Select-String -Path $log -Pattern ([regex]::Escape($needle)) -Quiet)) {
+              throw "mic.log 缺少 $needle"
+            }
+          }
+
       # 导出是「交给老师的最终产物」，坏掉时不会报错——只会生成一个打不开的 HTML。
       # 这里真的生成一遍再读回来，断言截图落在正确位置、特殊字符已转义。
       - name: Smoke test (classroom export)
@@ -581,15 +599,14 @@ jobs:
             - `LuminClass-portable.zip`：免安装便携版，解压到纯英文路径后运行 `LuminClass.exe`
             - `LuminClassBridge-net8.cipx` / `LuminClassBridge-net10.cipx`：ClassIsland 插件，按宿主运行时选一个
 
-            **本版修复**
-            - **课表读不到、一直显示「8 节 · 固定课表」**：插件按 ClassIsland 1.x 的模型猜 2.x，
-              三处全错——服务解析跳过了接口（`Type.IsAbstract` 对接口也返回 true，容器里找的却是
-              实现类）、课表集合是 `ObservableDictionary<Guid, T>`（`foreach` 出来是
-              `KeyValuePair`，当课表读属性全空）、`TimeType` 是 int 而非字符串。
-              现在按真实模型读：取 ClassIsland 当前在用的那份课表，按「第几个上课项」对齐
-              `ClassInfo.Index`，科目名用 `SubjectId` 回档案里查（含时间点默认课程）。
-            - **读不到状态时说明理由**：界面那行会带上 `provider-null` / `class-plan-missing`
-              这类插件判定，下次排障不用再要 dump。
+            **本版新增**
+            - **设置里可以选麦克风了**：教室机上插了 USB 领夹麦时，系统里同时存在板载阵列麦和 USB 麦，
+              以前只能靠名字打分自动挑，选错了照样「有声音」——录到的是风扇声或隔壁班。
+              现在「设置 → 麦克风」能钉死一个设备，下拉里会标出「回环，别选」（录的是电脑播放的声音）。
+              旁边有「测试 3 秒」：真开一次线、录一小段、报出设备名与电平，-55 dB 以下会直接提示
+              「几乎没声音，去查系统隐私设置」。指定的设备不在了会**自动回退并在界面上说明**，
+              不会默默换一个继续录。
+            - `--mic-test` 现在跟随设置里选的设备，日志里附完整设备清单，现场排障一条命令够用。
 
             **数据位置**：`%LOCALAPPDATA%\LuminClassData`（与安装目录分开，升级和卸载都不会动课堂录音）
 

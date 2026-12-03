@@ -830,11 +830,14 @@ class Engine(@Volatile var config: AppConfig) {
         update {
             it.copy(
                 phase = "录制中", currentLesson = record, recording = true,
-                today = mergeToday(record), message = null,
+                today = mergeToday(record),
+                // 指定的麦克风没开成会在这里留一句，否则老师只会觉得「今天录得不对」
+                message = s.micWarning,
                 lastSentence = "", recentSentences = emptyList()
             )
         }
-        Paths.log("engine", "开始录制 $index $subject startAt=$startAt mic=${s.micName}")
+        Paths.log("engine", "开始录制 $index $subject startAt=$startAt mic=${s.micName}" +
+            (s.micWarning?.let { " warn=$it" } ?: ""))
     }
 
     private fun finishLesson(reason: String = "手动结束", notify: Boolean = false, suppress: Boolean = false) {
